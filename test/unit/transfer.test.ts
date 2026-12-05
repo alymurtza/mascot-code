@@ -68,6 +68,7 @@ async function fetchFile(
       filled: options.filled,
       sources: options.sources ?? [{ url: server.url(path) }],
       headers: {},
+      home: server.url('/'),
       perNetwork: options.perNetwork ?? 'auto'
     },
     options.host ?? h
@@ -211,6 +212,7 @@ test('a link that is gone fails with a clear reason', async () => {
       packetSize: PacketTable.packetSizeFor(info.size!),
       sources: [{ url: server.url('/gone') }],
       headers: {},
+      home: server.url('/'),
       perNetwork: 2
     },
     host(() => [A])

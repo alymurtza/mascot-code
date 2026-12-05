@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process'
+import { logProblem } from './log'
 
 /** Puts the computer to sleep or shuts it down. */
 export function powerAction(action: 'sleep' | 'shutdown'): void {
   const run = (cmd: string, args: string[]): void => {
     execFile(cmd, args, { windowsHide: true }, (error) => {
-      if (error) console.error('[mascot] could not', action, error.message)
+      if (error) logProblem(`could not start ${action}`, error)
     })
   }
   if (process.platform === 'win32') {

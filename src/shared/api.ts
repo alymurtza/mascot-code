@@ -103,6 +103,8 @@ export interface Api {
   installUpdate(): Promise<void>
   /** Opens the browser extension's store page in the default browser. */
   openExtensionStore(): Promise<void>
+  /** Shows the log in its folder. */
+  showLog(): Promise<void>
   /** Opens the list of open-source software Mascot includes, and their licences. */
   openLicenses(): Promise<void>
   readClipboard(): Promise<string>

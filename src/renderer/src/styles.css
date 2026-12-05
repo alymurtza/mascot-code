@@ -348,6 +348,25 @@ select:focus-visible {
   align-items: center;
   gap: 8px;
 }
+.netstat .seed {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  border-radius: 6px;
+}
+.netstat .seed:hover .seed-name {
+  text-decoration: underline;
+}
+.seed-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .dot {
   width: 8px;
   height: 8px;

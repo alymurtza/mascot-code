@@ -25,6 +25,15 @@ export interface Source {
   url: string
   /** Set when the link stopped being used, with why. */
   dropped?: string
+  /** Backup links: the server's version of the file when the link was added. */
+  etag?: string
+  lastModified?: string
+  /** It stopped being used because the server turned it down (it has probably expired). */
+  expired?: boolean
+  /** It couldn't be reached when the download carried on; it's tried again next time. */
+  unreachable?: boolean
+  /** Connections using it now. */
+  active?: number
   /** Removed by the user: kept only so the same link isn't added back automatically. */
   removed?: boolean
 }
@@ -73,8 +82,22 @@ export interface Download {
   retryAt?: number
   /** Request headers the browser extension passed on (cookies, referrer). */
   headers?: Record<string, string>
+  /** They were removed once it finished: to download it again, it starts from the browser. */
+  headersRemoved?: boolean
   /** Torrent: info hash. */
   infoHash?: string
+  /** Torrent: bytes/s being sent to other people now, and bytes sent in all. */
+  uploadSpeed?: number
+  uploaded?: number
+  /** Finished torrent: it's being shared, or will be once it can (unset: it isn't). */
+  seeding?: 'checking' | 'seeding' | 'waiting' | 'paused'
+  /** How long it has been shared (ms), and what had been sent when that began. */
+  seedMs?: number
+  seedFrom?: number
+  /** Why it stopped being shared. */
+  seedNote?: string
+  /** Torrent still downloading: the user's choice of whether to share it afterwards. */
+  keepSeeding?: boolean
   /** Torrent: its files, in order; `name` is the path inside the torrent. */
   files?: TorrentFile[]
   /** The group it was added in, with others (shown together as one row). */
@@ -155,6 +178,9 @@ export type DownloadAction =
   | 'remove'
   | 'trash'
   | 'retry'
+  /** Share a torrent (once it finishes, if it hasn't), or don't. */
+  | 'seed'
+  | 'stop-seed'
   | 'restart'
   | 'first'
   | 'queue'

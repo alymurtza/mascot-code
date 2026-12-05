@@ -51,7 +51,7 @@ const cleanError = (e: unknown): string =>
 function AddSheet({
   initial,
   torrentFile,
-  headers
+  headers: givenHeaders
 }: {
   initial?: string
   torrentFile?: string
@@ -88,6 +88,8 @@ function AddSheet({
     error?: string
   } | null>(null)
   const [skipped, setSkipped] = useState<Set<number>>(new Set())
+  /** They belong to the link they came with, not to one typed over it. */
+  const headers = url.trim() === initial?.trim() ? givenHeaders : undefined
   const close = closeAdding
   /** Downloads that came while this window was open, waiting their turn. */
   const waiting = useApp((s) => s.offers)

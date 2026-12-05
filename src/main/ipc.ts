@@ -11,7 +11,8 @@ type Handlers = {
 export function serveApi(make: (window: BrowserWindow | null) => Handlers): void {
   ipcMain.handle(CALL_CHANNEL, async (event, method: string, ...args: unknown[]) => {
     const handlers = make(BrowserWindow.fromWebContents(event.sender))
-    if (!Object.hasOwn(handlers, method)) throw new Error(`Unknown call: ${method}`)
+    const testOnly = method.startsWith('test') && !process.env['MASCOT_TEST_USER_DATA']
+    if (testOnly || !Object.hasOwn(handlers, method)) throw new Error(`Unknown call: ${method}`)
     const handler = handlers[method as keyof Api] as (...a: unknown[]) => unknown
     return handler(...args)
   })

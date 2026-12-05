@@ -1,14 +1,18 @@
 import { existsSync } from 'node:fs'
 
+const WEB_LINK = /^(https?:\/\/|magnet:\?)/i
+
 /** A link the app can take from outside: a web link, a magnet link, or a .torrent file. Our own
  * mascot:// links (from the browser extension) carry a web link as `?url=`. */
 export function acceptLink(candidate: string): string | undefined {
   const text = candidate.trim()
-  if (/^https?:\/\//i.test(text) || /^magnet:\?/i.test(text)) return text
+  if (WEB_LINK.test(text)) return text
   if (/^mascot:/i.test(text)) {
     try {
       const inner = new URL(text).searchParams.get('url')
-      return inner ? acceptLink(inner) : undefined
+      // Any web page can open one of these, so never a file: just looking for one on a network
+      // share would send that server the user's Windows sign-in.
+      return inner && WEB_LINK.test(inner.trim()) ? inner.trim() : undefined
     } catch {
       return undefined
     }

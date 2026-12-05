@@ -115,6 +115,13 @@ export interface Settings {
   afterAll: AfterAll
   /** Bytes/s for everything together; 0 for none. */
   speedLimit: number
+  /** Bytes/s all torrents together may upload; 0 for no limit. */
+  torrentUploadLimit: number
+  /** Keep sharing torrents that finish, until they've sent this many times their size or been
+   * shared for this many hours (0: no such limit). */
+  seedAfter: boolean
+  seedRatio: number
+  seedHours: number
   slowMode: boolean
   hours: WeeklyHours
   limitWindow: LimitWindow

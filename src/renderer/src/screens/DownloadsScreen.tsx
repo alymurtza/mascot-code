@@ -14,6 +14,7 @@ const SECTIONS: [Group, string][] = [
   ['running', 'Downloading'],
   ['queued', 'Queued'],
   ['scheduled', 'Scheduled'],
+  ['seeding', 'Seeding'],
   ['done', 'Finished']
 ]
 
@@ -32,7 +33,11 @@ export function DownloadsScreen(): JSX.Element {
   const [query, setQuery] = useState('')
   const inUse = networks.filter((n) => n.status === 'in-use' || n.status === 'covering').length
   const anyRunning = downloads.some(
-    (d) => d.status === 'running' || d.status === 'waiting' || d.status === 'queued'
+    (d) =>
+      d.status === 'running' ||
+      d.status === 'waiting' ||
+      d.status === 'queued' ||
+      (d.seeding && d.seeding !== 'paused')
   )
   const q = query.trim().toLowerCase()
   const matches = (d: Download): boolean =>
@@ -184,7 +189,7 @@ export function DownloadsScreen(): JSX.Element {
             rows.push(<DownloadRow key={d.id} d={d} first={d.id === firstQueued} />)
           }
         }
-        if (section === 'attention' && all === 0) return null
+        if ((section === 'attention' || section === 'seeding') && all === 0) return null
         if (q && rows.length === 0) return null
         return (
           <Section

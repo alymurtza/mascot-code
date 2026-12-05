@@ -112,6 +112,8 @@ async function connectOnce(
       if (!options.secure) return finish(null, socket)
       const secure = tlsConnect({
         socket,
+        // What the certificate must be for (without it, Node checks for "localhost").
+        host,
         servername: isIP(host) ? undefined : host,
         ALPNProtocols: ['http/1.1']
       })

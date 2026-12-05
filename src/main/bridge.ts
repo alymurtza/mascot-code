@@ -1,3 +1,4 @@
+import { EXTENSION_IDS } from '../shared/extension'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 
 /**
@@ -23,8 +24,12 @@ export interface BridgeHost {
   show(page?: string): void
 }
 
-const EXTENSION_ORIGIN =
-  /^(chrome-extension|moz-extension|safari-web-extension|extension):\/\/[\w.-]+$/i
+/** Only Mascot's own extension. Firefox gives each installation its own ID, so there's no telling
+ * extensions apart here: in Firefox it goes through the native host, which Firefox checks. */
+const allowed = (origin: string): boolean =>
+  EXTENSION_IDS.some((id) => origin === `chrome-extension://${id}`)
+const site = (req: IncomingMessage): string | undefined =>
+  req.headers['sec-fetch-site'] as string | undefined
 const MAX_BODY = 64 * 1024
 
 let lastSeen = 0
@@ -51,7 +56,11 @@ function reply(res: ServerResponse, status: number, body: unknown, origin?: stri
 function handle(host: BridgeHost, req: IncomingMessage, res: ServerResponse): void {
   // Pages always say which site they're on; extensions say they're an extension or say nothing.
   const origin = req.headers.origin
-  if (origin !== undefined && !EXTENSION_ORIGIN.test(origin))
+  // Without an Origin, only a page's images and the like say they come from another site.
+  const page = origin === undefined && !['none', undefined].includes(site(req))
+  // A site can point its own name at this computer, but then that name is what's asked for.
+  const local = /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? '')
+  if (!local || page || (origin !== undefined && !allowed(origin)))
     return reply(res, 403, { error: 'Only the Mascot browser extension can use this' })
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -130,9 +139,10 @@ function handle(host: BridgeHost, req: IncomingMessage, res: ServerResponse): vo
 
 /** Starts listening on the first free port; resolves with it (or null if none was free). */
 export async function startBridge(
-  host: BridgeHost
+  host: BridgeHost,
+  ports = BRIDGE_PORTS
 ): Promise<{ port: number; server: Server } | null> {
-  for (const port of BRIDGE_PORTS) {
+  for (const port of ports) {
     const server = createServer((req, res) => handle(host, req, res))
     const ok = await new Promise<boolean>((resolve) => {
       server.once('error', () => resolve(false))

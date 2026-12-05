@@ -1,10 +1,21 @@
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
 import { sectionOf, type Section } from '@shared/group'
-import type { Download, DownloadAction } from '@shared/download'
+import type { Download, DownloadAction, Source } from '@shared/download'
+import type { SpeedUnit } from '../format'
 import { detectAlgorithm } from '@shared/checksum'
 import { api } from '../bridge'
 import { inAnHour, useNow } from '../clock'
-import { count, duration, fileTag, finishedNote, fitPath, size, speedParts, when } from '../format'
+import {
+  count,
+  duration,
+  fileTag,
+  finishedNote,
+  fitPath,
+  size,
+  speedParts,
+  uploadSpeed,
+  when
+} from '../format'
 import { Icon } from '../icons'
 import { get, report, set, toast, toggle, useApp } from '../store'
 import { ProgressRing } from './ProgressRing'
@@ -25,10 +36,40 @@ async function act(d: Download, action: DownloadAction): Promise<void> {
   }
 }
 
+/** What a link is doing, in words and a colour. */
+function linkStatus(s: Source): { text: string; color: string } {
+  if (s.dropped) {
+    const why = s.expired ? 'Expired' : s.unreachable ? 'Not reachable' : 'Can’t be used'
+    return { text: `${why}: ${s.dropped}`, color: 'var(--warn)' }
+  }
+  if (s.active)
+    return {
+      text: `In use: ${s.active} connection${s.active === 1 ? '' : 's'}`,
+      color: 'var(--ok)'
+    }
+  return { text: 'Not in use', color: 'var(--muted)' }
+}
+
+const ratio = (d: Download): string => ((d.uploaded ?? 0) / Math.max(1, d.size ?? 0)).toFixed(2)
+
+/** What a torrent being shared is doing. */
+function seedStatus(d: Download, unit: SpeedUnit): string {
+  if (d.seeding === 'paused') return 'Seeding paused'
+  if (d.seeding === 'waiting') return 'Waiting to seed'
+  if (d.seeding === 'checking') return 'Checking its files'
+  const chosen = d.files?.filter((f) => f.selected).length ?? 0
+  const some =
+    d.files && chosen < d.files.length ? ` · Sharing ${chosen} of ${d.files.length} files` : ''
+  return (
+    (d.uploadSpeed
+      ? `Seeding · Uploading ${uploadSpeed(d.uploadSpeed, unit)}`
+      : 'Seeding · No one is downloading') + some
+  )
+}
+
 function Links({ d }: { d: Download }): JSX.Element {
   const [adding, setAdding] = useState('')
   const [busy, setBusy] = useState(false)
-  const usable = d.sources.filter((s) => !s.removed && !s.dropped).length
   const visible = d.sources.filter((s) => !s.removed)
   const add = async (): Promise<void> => {
     const url = adding.trim()
@@ -37,7 +78,7 @@ function Links({ d }: { d: Download }): JSX.Element {
     try {
       await api.addMirror(d.id, url)
       setAdding('')
-      toast(`Added as a backup link. It now downloads from ${usable + 1} links.`)
+      toast(`Added as a backup link.${d.status === 'failed' ? ' Click Retry to use it.' : ''}`)
     } catch (error) {
       report(error)
     } finally {
@@ -50,7 +91,7 @@ function Links({ d }: { d: Download }): JSX.Element {
       <ul className="mlist" aria-label={`Links for ${d.name}`}>
         {visible.map((s, i) => {
           const main = s.url === d.url
-          const color = s.dropped ? 'var(--warn)' : 'var(--ok)'
+          const { text, color } = linkStatus(s)
           return (
             <li className="mrow" key={s.url}>
               <span className="dot" style={{ background: color, color }} />
@@ -58,7 +99,8 @@ function Links({ d }: { d: Download }): JSX.Element {
                 {readableLink(s.url)}
               </span>
               <span className="muted mst">
-                {s.dropped ? `Not used: ${s.dropped}` : main ? 'Main link' : 'In use'}
+                {main && 'Main link · '}
+                {text}
               </span>
               {!main && (
                 <button
@@ -381,6 +423,8 @@ function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
   const [picking, setPicking] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const queuedOthers = useApp((s) => s.downloads.some((x) => x.status === 'queued'))
+  const seedAfter = useApp((s) => s.settings.seedAfter)
+  const finished = group === 'done' || group === 'seeding'
   const ranged = d.ranged && d.packets
   const links = d.kind === 'web' && (group !== 'done' || d.sources.length > 1)
   const now = useNow(15_000)
@@ -391,18 +435,20 @@ function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
   const facts: [string, ReactNode][] =
     d.kind === 'torrent' && group !== 'attention'
       ? [
-          [group === 'done' ? 'Saved to' : 'Saving to', <PathText key="path" path={d.path} />],
+          [finished ? 'Saved to' : 'Saving to', <PathText key="path" path={d.path} />],
           ['Size', size(d.size)],
           ['Files', torrentFiles],
           group === 'done'
             ? ['Pieces', d.packets ? count(d.packets.total) : '—']
-            : ['Peers', group === 'running' ? count(d.connections) : '—']
+            : ['Peers', group === 'running' || group === 'seeding' ? count(d.connections) : '—'],
+          ['Uploaded', size(d.uploaded ?? 0)],
+          ['Ratio', ratio(d)]
         ]
       : group === 'running'
         ? [
             ['Saving to', <PathText key="path" path={d.folder} />],
             ['Packet size', d.packetSize ? size(d.packetSize) : 'One piece'],
-            ['Links', `${d.sources.filter((s) => !s.removed && !s.dropped).length} in use`],
+            ['Links', `${d.sources.filter((s) => s.active).length} in use`],
             ['Checksum', <ChecksumFact key="checksum" d={d} />]
           ]
         : group === 'attention'
@@ -459,13 +505,23 @@ function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
   const cancel = confirming
     ? btn('Click again to cancel', () => void act(d, 'cancel'), 'danger')
     : btn(
-        group === 'done' ? 'Remove from list' : 'Cancel',
-        () => (group === 'done' ? void act(d, 'remove') : setConfirming(true)),
-        group === 'done' ? '' : 'danger'
+        finished ? 'Remove from list' : 'Cancel',
+        () => (finished ? void act(d, 'remove') : setConfirming(true)),
+        finished ? '' : 'danger'
       )
   // A torrent's files keep their names until it has finished.
-  const renameBtn =
-    (d.kind === 'web' || group === 'done') && btn('Rename…', () => setRenaming(true))
+  const renameBtn = (d.kind === 'web' || finished) && btn('Rename…', () => setRenaming(true))
+  const keep = d.keepSeeding ?? seedAfter
+  const seedBtn =
+    d.kind === 'torrent' &&
+    (finished
+      ? d.seeding && d.seeding !== 'paused'
+        ? btn('Stop seeding', () => void act(d, 'stop-seed'))
+        : btn('Start seeding', () => void act(d, 'seed'))
+      : btn(
+          keep ? 'Don’t seed when finished' : 'Keep seeding when finished',
+          () => void act(d, keep ? 'stop-seed' : 'seed')
+        ))
   let actions: JSX.Element
   if (renaming) actions = <RenameForm d={d} onDone={() => setRenaming(false)} />
   else if (picking) actions = <StartAt d={d} onDone={() => setPicking(false)} />
@@ -480,6 +536,7 @@ function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
         {queuedOthers && btn('Move to queue', () => void act(d, 'queue'))}
         {btn('Start at…', () => setPicking(true))}
         {btn('Show in folder', () => void api.showInFolder(d.path))}
+        {seedBtn}
         {renameBtn}
         {btn('Copy link', () => void api.copyText(d.url).then(() => toast('Link copied.')))}
         {cancel}
@@ -496,13 +553,19 @@ function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
         {cancel}
       </>
     )
-  else if (group === 'done')
+  else if (finished)
     actions = (
       <>
         {btn('Open', () => void api.openFile(d.path).catch(report), 'primary')}
         {btn('Show in folder', () => void api.showInFolder(d.path))}
+        {seedBtn}
         {renameBtn}
-        {d.checksum?.result === 'mismatch' && btn('Download again', () => void act(d, 'restart'))}
+        {d.checksum?.result === 'mismatch' &&
+          (d.headersRemoved ? (
+            <span className="muted">To download it again, start it from your browser.</span>
+          ) : (
+            btn('Download again', () => void act(d, 'restart'))
+          ))}
         {cancel}
         {btn('Move file to Trash', () => void act(d, 'trash'), 'danger')}
       </>
@@ -527,6 +590,7 @@ function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
 }
 
 export function DownloadRow({ d, first }: { d: Download; first?: boolean }): JSX.Element {
+  const seedHours = useApp((s) => s.settings.seedHours)
   const unit = useApp((s) => s.settings.speedUnit)
   const open = useApp((s) => s.expanded.has(d.id))
   const selected = useApp((s) => s.selected.has(d.id))
@@ -590,6 +654,11 @@ export function DownloadRow({ d, first }: { d: Download; first?: boolean }): JSX
           <span className="c-now">
             <span className="c-pulse" aria-hidden />
             {pk.active} downloading at once
+          </span>
+        )}
+        {running && !!d.uploadSpeed && (
+          <span>
+            Uploading <span className="num">{uploadSpeed(d.uploadSpeed, unit)}</span>
           </span>
         )}
         {!running && pk.partDone > 0 && <span className="num">· {pk.partDone} part done</span>}
@@ -672,6 +741,29 @@ export function DownloadRow({ d, first }: { d: Download; first?: boolean }): JSX
       )
       right = badge
     }
+  } else if (group === 'seeding') {
+    const left = seedHours * 3600 - (d.seedMs ?? 0) / 1000
+    sub = <span>{seedStatus(d, unit)}</span>
+    right = (
+      <>
+        <div className="c-side">
+          <span className="num">
+            {size(d.uploaded ?? 0)} uploaded · Ratio {ratio(d)}
+          </span>
+          {seedHours > 0 && <span>{duration(Math.max(0, left))} left</span>}
+        </div>
+        <button
+          className="btn"
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            void act(d, d.seeding === 'paused' ? 'seed' : 'stop-seed')
+          }}
+        >
+          {d.seeding === 'paused' ? 'Start seeding' : 'Stop seeding'}
+        </button>
+      </>
+    )
   } else if (group === 'attention') {
     sub = <span>{retrying ? 'Retrying…' : d.message}</span>
     right = (
@@ -691,7 +783,7 @@ export function DownloadRow({ d, first }: { d: Download; first?: boolean }): JSX
     sub = (
       <>
         <span className="num">{size(d.size)}</span>
-        <span>{finishedNote(d)}</span>
+        <span>{d.seedNote ?? finishedNote(d)}</span>
       </>
     )
     right =

@@ -11,7 +11,7 @@ import {
 } from 'electron'
 import { existsSync, readFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { DeviceView } from '../shared/api'
 import type { Download } from '../shared/download'
 import { EXTENSION_STORE_URL } from '../shared/extension'
@@ -20,6 +20,16 @@ import { THEMES } from '../shared/themes'
 import { Engine } from './downloads'
 import { emit, serveApi } from './ipc'
 import { acceptLink, linkFromArgs } from './links'
+import {
+  log,
+  logClosed,
+  logDownloads,
+  logNetworks,
+  logPath,
+  logProblem,
+  logSessionEnd,
+  logStart
+} from './log'
 import { setTestAdapters, testMode } from './net/adapters'
 import { closeAllConnections } from './net/connect'
 import { Networks } from './networks'
@@ -94,7 +104,7 @@ function createWindow(hidden: boolean): BrowserWindow {
     ...(process.platform === 'linux' ? { frame: false } : {}),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
+      sandbox: true,
       backgroundThrottling: !hiddenForTests
     }
   })
@@ -117,6 +127,7 @@ function createWindow(hidden: boolean): BrowserWindow {
   // Windows is shutting down or signing out: it may not wait for a normal quit, so everything is
   // written to disk first.
   window.on('session-end', () => {
+    logSessionEnd()
     engine?.saveNow()
     networks.saveNow()
     settings.flush()
@@ -146,6 +157,8 @@ function createWindow(hidden: boolean): BrowserWindow {
     if (/^https?:/i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
+  // It only ever shows Mascot's own page: any other would get the same control of the app.
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
   // Cut, copy and paste in text fields; copy for selected text.
   window.webContents.on('context-menu', (_event, { isEditable, selectionText, editFlags }) => {
     const items: Electron.MenuItemConstructorOptions[] = isEditable
@@ -207,6 +220,7 @@ function trayStatus(): Parameters<TrayIcon['update']>[0] {
     downloading: running.length,
     queued: list.filter((d) => d.status === 'queued').length,
     failed: list.filter((d) => d.status === 'failed').length,
+    seeding: list.filter((d) => d.seeding === 'seeding').length,
     unseenFailure: engine.unseenFailure
   }
 }
@@ -289,16 +303,23 @@ function devices(): DeviceView[] {
 
 void app.whenReady().then(async () => {
   app.setAppUserModelId('com.mascot.downloader')
+  logStart()
   settings = new SettingsStore()
   networks = new Networks(settings)
   const torrents = new TorrentHub((id, bytes) => networks.received(id, bytes))
-  networks.onChange(() => torrents.setNetworks(networks.allowed()))
+  networks.onChange(() => {
+    torrents.setNetworks(networks.allowed())
+    logNetworks(networks.allowed().map((a) => a.kind))
+  })
+  torrents.setUploadLimit(settings.get().torrentUploadLimit)
+  settings.onChange((s) => torrents.setUploadLimit(s.torrentUploadLimit))
   setInterval(() => torrents.setLimit(networks.total.rate), 1000).unref()
   engine = new Engine(
     settings,
     networks,
     {
       changed: () => {
+        logDownloads(engine.list())
         emit('downloads', () => engine.list(), 250)
         updateTray()
       },
@@ -309,6 +330,7 @@ void app.whenReady().then(async () => {
     (path) => shell.trashItem(path),
     torrents
   )
+  logDownloads(engine.list())
   tray = new TrayIcon(
     icon,
     {
@@ -343,7 +365,7 @@ void app.whenReady().then(async () => {
   whenExtensionSeen((at) => {
     if (at - settings.get().extensionSeenAt > 60_000) settings.update({ extensionSeenAt: at })
   })
-  updates.start().catch((error) => console.error('[mascot] updates failed to start', error))
+  updates.start().catch((error) => logProblem('updates failed to start', error))
 
   serveApi((window) => ({
     ping: async () => 'pong' as const,
@@ -416,6 +438,8 @@ void app.whenReady().then(async () => {
         else if (action === 'first') await engine.first(id)
         else if (action === 'queue') await engine.toQueue(id)
         else if (action === 'start-now') engine.startNow(id)
+        else if (action === 'seed') engine.seed(id)
+        else if (action === 'stop-seed') await engine.stopSeed(id)
       }
     },
     startAt: async (ids, at) => {
@@ -442,10 +466,12 @@ void app.whenReady().then(async () => {
       return result.canceled ? null : (result.filePaths[0] ?? null)
     },
     showInFolder: async (path) => {
-      if (existsSync(path)) shell.showItemInFolder(path)
-      else await shell.openPath(join(path, '..'))
+      // Only ever shown, never opened: opening could start a program.
+      shell.showItemInFolder(existsSync(path) ? path : dirname(path))
     },
     openFile: async (path) => {
+      if (!engine.list().some((d) => d.status === 'done' && d.path === path))
+        throw new Error('Only finished downloads can be opened')
       const error = await shell.openPath(path)
       if (error) throw new Error(error)
     },
@@ -459,6 +485,11 @@ void app.whenReady().then(async () => {
     openExtensionStore: async () => {
       if (process.env['MASCOT_TEST_USER_DATA'] !== undefined) return
       await shell.openExternal(EXTENSION_STORE_URL)
+    },
+    showLog: async () => {
+      const path = logPath()
+      if (existsSync(path)) shell.showItemInFolder(path)
+      else throw new Error('There’s no log yet')
     },
     openLicenses: async () => {
       const file = app.isPackaged
@@ -493,7 +524,7 @@ void app.whenReady().then(async () => {
   // each browser) and, as a fallback, the local bridge.
   if ((!testing && app.isPackaged) || process.env['MASCOT_TEST_NATIVE'])
     void registerNativeHost().catch((error) =>
-      console.error('[mascot] couldn’t register with the browsers', error)
+      logProblem('couldn’t register with the browsers', error)
     )
   // The browser extension hands downloads over here.
   if (!testing || process.env['MASCOT_TEST_BRIDGE']) {
@@ -510,13 +541,23 @@ void app.whenReady().then(async () => {
         showWindow()
         if (page === 'settings' || page === 'downloads') emit('show', { page })
       }
-    }).catch((error) => console.error('[mascot] browser bridge failed to start', error))
+    }).catch((error) => logProblem('browser bridge failed to start', error))
   }
   mainWindow = createWindow(startHidden)
   if (startHidden || settings.get().closeAction === 'tray') tray.ensure()
   if (hiddenForTests) app.dock?.hide()
   app.on('activate', () => showWindow())
   nativeTheme.on('updated', () => mainWindow?.setBackgroundColor(background()))
+})
+
+// Only noted: what happens next stays the same.
+process.on('uncaughtExceptionMonitor', (error) => logProblem('unexpected error', error))
+app.on('render-process-gone', (_event, _contents, details) =>
+  log(`PROBLEM the window stopped: ${details.reason} (${details.exitCode})`)
+)
+app.on('child-process-gone', (_event, details) => {
+  if (details.reason !== 'clean-exit')
+    log(`PROBLEM a ${details.type} process stopped: ${details.reason} (${details.exitCode})`)
 })
 
 let suspended = false
@@ -527,7 +568,11 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shuttingDown) return
   shuttingDown = true
-  const force = setTimeout(() => app.exit(0), 6000)
+  log('Closing')
+  const force = setTimeout(() => {
+    log('PROBLEM closing took too long and was cut short')
+    app.exit(0)
+  }, 6000)
   // Downloads pause (they carry on next time), then every connection closes before exiting,
   // so no data is still arriving while the app shuts down. It starts on a turn of its own:
   // a quit can be asked for while a connection is in the middle of handing over data, and
@@ -543,7 +588,9 @@ app.on('before-quit', (event) => {
         settings.flush()
         tray.destroy()
         // A downloaded update installs as Mascot closes (and doesn't open it again).
-        if (updates?.ready && !updates.installing) updates.install(false)
+        const updating = updates?.ready && !updates.installing
+        logClosed(updating ? ' to install an update' : '')
+        if (updating) updates?.install(false)
         else app.exit(0)
       })
   })

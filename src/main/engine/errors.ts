@@ -5,7 +5,9 @@ export class DownloadError extends Error {
     /** 'source': this link is no good (other links may be); 'network': this network had
      * trouble; 'busy': the server asked to slow down; 'fatal': nothing will help. */
     readonly scope: 'source' | 'network' | 'busy' | 'fatal',
-    readonly retryAfterMs?: number
+    readonly retryAfterMs?: number,
+    /** The server turned the link down: it has probably expired. */
+    readonly expired = false
   ) {
     super(message)
   }
@@ -15,12 +17,12 @@ export function httpError(status: number, retryAfter?: string): DownloadError {
   const after = retryAfter ? retryAfterMs(retryAfter) : undefined
   if (status === 429 || status === 503)
     return new DownloadError('The server is busy', 'busy', after)
-  if (status === 401) return new DownloadError('The server asks for a sign-in', 'source')
-  if (status === 403) return new DownloadError('The server refused access (403)', 'source')
-  if (status === 404)
-    return new DownloadError('The file isn’t on the server any more (404)', 'source')
-  if (status === 410)
-    return new DownloadError('The file was removed from the server (410)', 'source')
+  const gone = (message: string): DownloadError =>
+    new DownloadError(message, 'source', undefined, true)
+  if (status === 401) return gone('The server asks for a sign-in')
+  if (status === 403) return gone('The server refused access (403)')
+  if (status === 404) return gone('The file isn’t on the server any more (404)')
+  if (status === 410) return gone('The file was removed from the server (410)')
   if (status === 416)
     return new DownloadError('The server can’t send that part of the file', 'source')
   if (status >= 500) return new DownloadError(`The server had a problem (${status})`, 'network')

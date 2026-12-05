@@ -13,12 +13,12 @@ import { Limiter } from '../engine/throttle'
 let adapters: Adapter[] = []
 let bindDevices = false
 const original = net.connect.bind(net) as typeof net.connect
-/** Open connections and how many bytes each had read at the last report. */
-const open = new Map<Paced, { adapter: string; reported: number }>()
+/** Open connections and how many bytes each had read and sent at the last report. */
+const open = new Map<Paced, { adapter: string; read: number; sent: number }>()
 
 /** A peer connection on one network: it leaves through that network's device (Linux, macOS) or
- * from its address, connects in the background, and paces what it reads to the network's speed
- * limit. Behaves like the socket WebTorrent expects: 'connect', 'error', 'close', data. */
+ * from its address, connects in the background, and paces what it reads and sends to the
+ * network's speed limit. Behaves like the socket WebTorrent expects: 'connect', 'error', 'close', data. */
 class Paced extends Duplex {
   private socket: Socket | null = null
   private waiting: (() => void) | null = null
@@ -26,6 +26,7 @@ class Paced extends Duplex {
   private held = false
   private endAfterHeld = false
   bytesRead = 0
+  bytesSent = 0
 
   constructor(
     connecting: Promise<Socket>,
@@ -80,7 +81,15 @@ class Paced extends Duplex {
       this.waiting = () => this._write(chunk, _encoding, done)
       return
     }
-    this.socket.write(chunk, done)
+    const socket = this.socket
+    const write = (): void => {
+      if (this.destroyed) return done()
+      this.bytesSent += chunk.length
+      socket.write(chunk, done)
+    }
+    const limiter = limiters.get(this.adapter)
+    if (limiter && limiter.rate > 0) void limiter.take(chunk.length).then(write)
+    else write()
   }
 
   _final(done: () => void): void {
@@ -135,7 +144,7 @@ function pick(remote: string): Adapter | undefined {
 }
 
 function track(conn: Paced, adapter: string): void {
-  open.set(conn, { adapter, reported: 0 })
+  open.set(conn, { adapter, read: 0, sent: 0 })
   conn.once('close', () => {
     report(conn)
     open.delete(conn)
@@ -143,22 +152,33 @@ function track(conn: Paced, adapter: string): void {
 }
 
 /** Bytes per network since the last call, including connections closed in between. */
-const pending: Record<string, number> = {}
+let received: Record<string, number> = {}
+let sent: Record<string, number> = {}
 function report(conn: Paced): void {
   const entry = open.get(conn)
   if (!entry) return
-  const read = conn.bytesRead
-  if (read > entry.reported) {
-    pending[entry.adapter] = (pending[entry.adapter] ?? 0) + read - entry.reported
-    entry.reported = read
-  }
+  const { adapter } = entry
+  if (conn.bytesRead > entry.read)
+    received[adapter] = (received[adapter] ?? 0) + conn.bytesRead - entry.read
+  if (conn.bytesSent > entry.sent)
+    sent[adapter] = (sent[adapter] ?? 0) + conn.bytesSent - entry.sent
+  entry.read = conn.bytesRead
+  entry.sent = conn.bytesSent
 }
 
-export function takeUsage(): Record<string, number> {
+export function takeUsage(): { bytes: Record<string, number>; sent: Record<string, number> } {
   for (const conn of open.keys()) report(conn)
-  const out = { ...pending }
-  for (const key of Object.keys(pending)) delete pending[key]
+  const out = { bytes: received, sent }
+  received = {}
+  sent = {}
   return out
+}
+
+/** Closes connections no torrent uses. WebTorrent can lose track of one: a peer that others
+ * report as gone is closed while still in its queue, then connected to anyway, and that
+ * connection is never closed (seen with real torrents: idle connections stayed after pausing). */
+export function closeUnused(inUse: Set<unknown>): void {
+  for (const conn of open.keys()) if (!inUse.has(conn)) conn.destroy()
 }
 
 /** The networks to use; connections on networks no longer allowed are closed. */
@@ -170,6 +190,17 @@ export function setNetworks(next: Adapter[], devices: boolean): void {
 }
 
 export function installPeerSockets(): void {
+  // No one can connect to Mascot: those connections would go around the chosen networks, their
+  // limits and switching them off. WebTorrent still needs something to listen on.
+  const create = net.createServer.bind(net) as typeof net.createServer
+  ;(net as { createServer: unknown }).createServer = (): net.Server => {
+    const server = create()
+    server.maxConnections = 0
+    const listen = server.listen.bind(server) as (p: number, h: string, f: () => void) => net.Server
+    server.listen = ((port: number, done: () => void) =>
+      listen(port, '127.0.0.1', done)) as typeof server.listen
+    return server
+  }
   ;(net as { connect: unknown }).connect = (...args: unknown[]): Socket | Paced => {
     const opts = (typeof args[0] === 'object' ? args[0] : { port: args[0], host: args[1] }) as {
       host: string

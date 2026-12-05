@@ -10,6 +10,7 @@ import {
   writeSync
 } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { log, logProblem } from './log'
 
 /** Writes JSON all the way to the disk in a temp file, then puts it in place. */
 export function writeJsonSync(path: string, value: unknown): void {
@@ -43,13 +44,17 @@ export class JsonFile<T> {
   read(): T | undefined {
     for (const path of [this.path, this.path + '.bak']) {
       try {
-        return JSON.parse(readFileSync(path, 'utf8')) as T
+        const value = JSON.parse(readFileSync(path, 'utf8')) as T
+        if (path !== this.path)
+          log(`PROBLEM ${this.name} was missing or unreadable: used its backup`)
+        return value
       } catch {
         // Missing or unreadable: try the backup.
       }
     }
     // Neither can be read: keep the broken file aside rather than writing over it.
     if (existsSync(this.path)) {
+      log(`PROBLEM ${this.name} and its backup couldn’t be read: it was kept aside`)
       try {
         renameSync(this.path, `${this.path}.broken-${Date.now()}`)
       } catch {
@@ -81,7 +86,7 @@ export class JsonFile<T> {
         renameSync(temp, this.path)
       } else writeJsonSync(this.path, value)
     } catch (error) {
-      console.error('[mascot] could not save', this.path, error)
+      logProblem(`could not save ${this.name}`, error)
     }
   }
 }

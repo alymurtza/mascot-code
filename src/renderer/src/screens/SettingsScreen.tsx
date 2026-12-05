@@ -623,6 +623,21 @@ export function SettingsScreen(): JSX.Element {
             )}
           </div>
           <UpdatesCard version={version} />
+          <div className="card">
+            <h3>Log</h3>
+            <span className="muted" style={{ fontSize: 13 }}>
+              Helps find out what went wrong. It stays on this computer and leaves out links, file
+              names and folders.
+            </span>
+            <button
+              className="btn"
+              type="button"
+              style={{ justifySelf: 'start' }}
+              onClick={() => void api.showLog().catch(report)}
+            >
+              Show log
+            </button>
+          </div>
         </div>
       </div>
     </>

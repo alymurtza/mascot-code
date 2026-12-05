@@ -178,6 +178,39 @@ function RunAtOnceInput({ value }: { value: number }): JSX.Element {
   )
 }
 
+/** A number that can be left empty (0: no limit). Saved only once it's been changed: what's shown
+ * is rounded. */
+function NumberBox(props: {
+  label: string
+  /** For screen readers, when the label needs the one before it. */
+  name?: string
+  unit?: string
+  value: number
+  onSave: (value: number) => void
+}): JSX.Element {
+  const shown = props.value ? String(+props.value.toPrecision(4)) : ''
+  const [text, setText] = useState(shown)
+  const name = props.name ?? props.label
+  return (
+    <div className="inline">
+      <span className="muted">{props.label}</span>
+      <input
+        className="inp num"
+        style={{ width: 70 }}
+        aria-label={props.unit ? `${name} in ${props.unit}` : name}
+        placeholder="None"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => {
+          const n = Number(text)
+          if (text !== shown) props.onSave(n > 0 && Number.isFinite(n) ? n : 0)
+        }}
+      />
+      {props.unit && <span className="muted">{props.unit}</span>}
+    </div>
+  )
+}
+
 export function QueueScreen(): JSX.Element {
   const { downloads, settings } = useApp()
   const queued = downloads.filter((d) => d.status === 'queued')
@@ -192,9 +225,6 @@ export function QueueScreen(): JSX.Element {
   const hours = settings.hours
   const window = settings.limitWindow
   const [limitText, setLimitText] = useState(String(+inUnit(window.rate, unit).toFixed(1)))
-  const [totalText, setTotalText] = useState(
-    settings.speedLimit ? String(+inUnit(settings.speedLimit, unit).toFixed(1)) : ''
-  )
   const now = new Date()
   const today = (now.getDay() + 6) % 7
   const nowPct = ((now.getHours() * 60 + now.getMinutes()) / 1440) * 100
@@ -279,24 +309,18 @@ export function QueueScreen(): JSX.Element {
             You get 60 seconds to cancel first.
           </span>
         )}
-        <div className="inline">
-          <span className="muted">Total speed limit</span>
-          <input
-            className="inp num"
-            style={{ width: 70 }}
-            aria-label={`Total speed limit in ${unitName}`}
-            placeholder="None"
-            value={totalText}
-            onChange={(e) => setTotalText(e.target.value)}
-            onBlur={() =>
-              save({
-                speedLimit:
-                  Number(totalText) > 0 ? Math.round(fromUnit(Number(totalText), unit)) : 0
-              })
-            }
-          />
-          <span className="muted">{unitName}</span>
-        </div>
+        <NumberBox
+          label="Total speed limit"
+          unit={unitName}
+          value={inUnit(settings.speedLimit, unit)}
+          onSave={(v) => save({ speedLimit: Math.round(fromUnit(v, unit)) })}
+        />
+        <NumberBox
+          label="Torrent upload limit"
+          unit={unitName}
+          value={inUnit(settings.torrentUploadLimit, unit)}
+          onSave={(v) => save({ torrentUploadLimit: Math.ceil(fromUnit(v, unit)) })}
+        />
         <div className="inline">
           <button
             className="switch"
@@ -309,6 +333,30 @@ export function QueueScreen(): JSX.Element {
           />
           <span>Slow mode</span>
         </div>
+        <div className="inline">
+          <span className="muted">When a torrent finishes</span>
+          <Choice
+            label="When a torrent finishes"
+            value={settings.seedAfter ? 'seed' : 'stop'}
+            options={[
+              ['stop', 'Stop'],
+              ['seed', 'Keep seeding']
+            ]}
+            onChange={(v) => save({ seedAfter: v === 'seed' })}
+          />
+        </div>
+        <NumberBox
+          label="Stop seeding at ratio"
+          value={settings.seedRatio}
+          onSave={(seedRatio) => save({ seedRatio })}
+        />
+        <NumberBox
+          label="or after"
+          name="Stop seeding after"
+          unit="hours"
+          value={settings.seedHours}
+          onSave={(seedHours) => save({ seedHours })}
+        />
       </div>
       <Section label="Downloading" count={active.length}>
         {active.length === 0 && <div className="empty">Nothing downloading.</div>}

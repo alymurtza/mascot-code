@@ -24,6 +24,15 @@ export function speedParts(bytesPerSecond: number, unit: SpeedUnit): [string, st
   ]
 }
 
+/** An upload speed: small ones in KB/s or Kbps, so a slow upload never reads as 0.0. */
+export function uploadSpeed(bytesPerSecond: number, unit: SpeedUnit): string {
+  if (unit === 'bits' && bytesPerSecond * 8 < 1e5)
+    return `${Math.max(1, Math.round((bytesPerSecond * 8) / 1000))} Kbps`
+  if (unit === 'bytes' && bytesPerSecond < MB / 10)
+    return `${Math.max(1, Math.round(bytesPerSecond / 1024))} KB/s`
+  return speed(bytesPerSecond, unit)
+}
+
 export const speed = (bytesPerSecond: number, unit: SpeedUnit): string =>
   speedParts(bytesPerSecond, unit).join(' ')
 
@@ -37,10 +46,14 @@ export const fromUnit = (value: number, unit: SpeedUnit): number =>
 
 export function duration(seconds: number | undefined): string {
   if (seconds === undefined || !Number.isFinite(seconds)) return '—'
-  if (seconds >= 3600)
-    return `${Math.floor(seconds / 3600)} h ${Math.round((seconds % 3600) / 60)} min`
-  if (seconds >= 60) return `${Math.floor(seconds / 60)} min ${Math.round(seconds % 60)} s`
-  return `${Math.max(1, Math.ceil(seconds))} s`
+  // Rounded before it's split, so it never reads "23 h 60 min".
+  const minutes = Math.round(seconds / 60)
+  if (minutes >= 60) {
+    const rest = minutes % 60
+    return `${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ''}`
+  }
+  const whole = Math.max(1, Math.ceil(seconds))
+  return whole >= 60 ? `${Math.floor(whole / 60)} min ${whole % 60} s` : `${whole} s`
 }
 
 export const count = (n: number): string => n.toLocaleString('en-US')

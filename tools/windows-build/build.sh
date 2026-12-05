@@ -11,6 +11,8 @@ if ! command -v node >/dev/null && [ -s "$HOME/.nvm/nvm.sh" ]; then
   . "$HOME/.nvm/nvm.sh" >/dev/null
 fi
 rm -rf dist
+# Exactly the packages in package-lock.json, whatever was installed before.
+npm ci
 npx electron-vite build
 node scripts/notices.mjs
 ND=node_modules/node-datachannel

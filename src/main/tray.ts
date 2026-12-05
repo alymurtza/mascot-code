@@ -136,6 +136,8 @@ export interface TrayStatus {
   downloading: number
   queued: number
   failed: number
+  /** Torrents being shared now. */
+  seeding: number
   /** A failure the user hasn't looked at yet. */
   unseenFailure: boolean
 }
@@ -194,6 +196,7 @@ export class TrayIcon {
       )
     if (status.queued) parts.push(`${status.queued} queued`)
     if (status.failed) parts.push(`${status.failed} failed`)
+    if (status.seeding) parts.push(`${status.seeding} seeding`)
     const tooltip = parts.join('\n')
     const key = `${digits}|${failed}`
     if (this.tray && key !== this.shown) {

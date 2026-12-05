@@ -34,6 +34,8 @@ export interface TransferSetup {
   /** Shared with the download: links added or removed show up here (see sourcesChanged). */
   sources: Source[]
   headers: Record<string, string>
+  /** The link the headers were given for: private ones only go to its site. */
+  home: string
   /** Connections per network: a number, or 'auto'. */
   perNetwork: 'auto' | number
 }
@@ -51,6 +53,9 @@ interface Slot {
   connection: Connection
   abort: AbortController
   source?: Source
+  /** The address its last request went straight to, kept from an earlier redirect. */
+  known?: string
+  /** Failures in a row without any data. */
   failures: number
   /** Set to stop this slot after its current packet. */
   retire: boolean
@@ -119,6 +124,13 @@ export class WebTransfer {
 
   get connections(): number {
     return this.slots.size
+  }
+
+  /** Connections using a link now. */
+  connectionsOn(source: Source): number {
+    let n = 0
+    for (const slot of this.slots.values()) if (slot.source === source) n++
+    return n
   }
 
   /** Bytes/s per network, now. */
@@ -311,8 +323,10 @@ export class WebTransfer {
     lane.holdUntil = Date.now() + 30_000
   }
 
-  private pickSource(): Source | undefined {
-    const usable = this.usableSources()
+  /** The link with the fewest connections; not `avoid`, unless it's the only one. */
+  private pickSource(avoid?: Source): Source | undefined {
+    const all = this.usableSources()
+    const usable = all.length > 1 ? all.filter((s) => s !== avoid) : all
     if (usable.length === 0) return undefined
     const counts = new Map<Source, number>(usable.map((s) => [s, 0]))
     for (const slot of this.slots.values())
@@ -350,8 +364,6 @@ export class WebTransfer {
       try {
         if (this.table) await this.fetchPacket(slot, lease!)
         else await this.fetchWhole(slot)
-        if (slot.failures > 0) this.host.networkHealth(slot.adapterId, true)
-        slot.failures = 0
       } catch (error) {
         if (this.stopped || slot.retire) return
         if (slot.abort.signal.aborted && !(error instanceof DownloadError)) continue
@@ -375,13 +387,17 @@ export class WebTransfer {
     }
     if (scope === 'source' && slot.source) {
       const source = slot.source
-      // A link that redirected may have led to a short-lived address: look it up again once.
-      if (this.resolved.has(source) && this.resolved.get(source) !== source.url) {
-        this.resolved.delete(source)
+      // The server answered, so the network works.
+      slot.failures = 0
+      // A link that redirected may have led to a short-lived address: look it up again. If
+      // that's refused too, it's the link.
+      if (slot.known && slot.known !== source.url) {
+        if (this.resolved.get(source) === slot.known) this.resolved.delete(source)
         return
       }
       if (!source.dropped) {
         source.dropped = this.lastError
+        source.expired = (error as DownloadError).expired || undefined
         this.host.sourceDropped(source)
       }
       for (const other of this.slots.values()) if (other.source === source) other.source = undefined
@@ -398,6 +414,8 @@ export class WebTransfer {
     slot.failures++
     slot.connection.reset()
     if (slot.failures >= 3) this.host.networkHealth(slot.adapterId, false)
+    // It may be the link's server rather than the network: another link is tried next.
+    slot.source = this.pickSource(slot.source)
     await sleep(Math.min(30_000, 500 * 2 ** slot.failures), this.stopper.signal)
   }
 
@@ -409,9 +427,15 @@ export class WebTransfer {
       ...(range ? { range } : {}),
       'accept-encoding': 'identity'
     }
-    const known = this.resolved.get(source)
-    const { res, url } = await follow(slot.connection, known ?? source.url, headers, signal)
-    this.resolved.set(source, url)
+    const known = (slot.known = this.resolved.get(source))
+    const { res, url } = await follow(
+      slot.connection,
+      known ?? source.url,
+      headers,
+      signal,
+      this.setup.home
+    )
+    if (!known) this.resolved.set(source, url)
     return res
   }
 
@@ -436,6 +460,11 @@ export class WebTransfer {
       for await (const chunk of res as AsyncIterable<Buffer>) {
         arm()
         this.lastBytesAt = Date.now()
+        // A connection cut off later was the server's doing: data gets through.
+        if (slot.failures > 0) {
+          slot.failures = 0
+          this.host.networkHealth(slot.adapterId, true)
+        }
         // Data used counts it as it arrives; the speed counts it once the speed limit lets it
         // through, so a burst waiting in the connection doesn't show as going over the limit.
         this.host.received(slot.adapterId, chunk.length)

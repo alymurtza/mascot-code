@@ -35,7 +35,7 @@ test.beforeAll(bridgePortsFree)
 test('the browser extension hands a download over, with the page’s cookies; web pages are refused', async () => {
   server.files.set('/members/file.zip', { body: randomFile(500_000) })
   run = await launch({ env: { MASCOT_TEST_BRIDGE: '1' } })
-  const ext = 'chrome-extension://abcdefghijklmnop'
+  const ext = 'chrome-extension://jdbajgaajkoafbdfgnldbfmloclfgnjg'
   await expect
     .poll(() =>
       fetch(`${bridge}/hello`, { headers: { origin: ext } })
@@ -207,7 +207,7 @@ test('a download a page starts by itself goes to Mascot, even a quick one while 
 test('every file goes to Mascot unless “Leave small files to the browser” is on', async () => {
   await run?.close()
   run = await launch({ env: { MASCOT_TEST_BRIDGE: '1' } })
-  const ext = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop'
+  const ext = 'chrome-extension://jdbajgaajkoafbdfgnldbfmloclfgnjg'
   const minBytes = async (): Promise<number> =>
     (await (await fetch(`${bridge}/hello`, { headers: { origin: ext } })).json()).minBytes
   await expect.poll(minBytes).toBe(0)
@@ -283,7 +283,7 @@ test('several downloads from the browser while the window is open: they wait the
   const names = ['one.zip', 'two.zip', 'three.zip', 'four.zip']
   for (const n of names) server.files.set(`/many/${n}`, { body: randomFile(200_000) })
   run = await launch({ env: { MASCOT_TEST_BRIDGE: '1' } })
-  const ext = 'chrome-extension://abcdefghijklmnop'
+  const ext = 'chrome-extension://jdbajgaajkoafbdfgnldbfmloclfgnjg'
   await expect
     .poll(() =>
       fetch(`${bridge}/hello`, { headers: { origin: ext } })

@@ -1,8 +1,17 @@
 import { detectAlgorithm } from '../shared/checksum'
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
-import { rename, rm, stat } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import {
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from 'node:fs'
+import { app } from 'electron'
+import { rename, rm, rmdir, stat } from 'node:fs/promises'
+import { basename, dirname, join, sep } from 'node:path'
 import type {
   AddRequest,
   Download,
@@ -14,6 +23,9 @@ import type {
 import { hoursAllow } from '../shared/settings'
 import { describe, DownloadError, isDiskError } from './engine/errors'
 import { PART_SUFFIX, safeName, uniquePath } from './engine/names'
+import { markFromWeb } from './fromWeb'
+import { seal, unseal } from './secrets'
+import { unsafeNames } from './torrent/paths'
 import { PacketTable } from './engine/packets'
 import { checkLink, strongEtag } from './engine/probe'
 import { WebTransfer } from './engine/webTransfer'
@@ -35,6 +47,16 @@ interface Job {
   transfer?: WebTransfer | TorrentTransfer
   /** Torrents: where it comes from and the files chosen. */
   torrent?: { source: TorrentSource; files?: number[] }
+  /** Torrent: bytes sent in earlier runs. */
+  uploadedBefore?: number
+  /** Torrent: some of it was there before this download (or had finished), so cancelling
+   * deletes nothing. */
+  existed?: boolean
+  /** Seeding: the transfer sharing it, and when that has ended. */
+  seed?: TorrentTransfer
+  seedEnded?: Promise<void>
+  /** Its sign-in details as they're saved. */
+  sealed?: string
   /** Settles when the running transfer has stopped. */
   running?: Promise<void>
   /** What it should become when its transfer stops (pause, queue, …). */
@@ -51,6 +73,8 @@ interface Job {
 interface Saved {
   d: Download
   torrent?: Job['torrent']
+  existed?: boolean
+  sealed?: string
   partPath: string
   filled?: string
   order: number
@@ -107,6 +131,27 @@ const filledBytes = (filled: ArrayLike<number> | undefined): number => {
   return sum
 }
 
+/** A magnet link's .torrent, kept while it's in the list, so it can be seeded without asking
+ * others for it. */
+const detailsPath = (id: string): string =>
+  join(app.getPath('userData'), 'torrents', `${basename(id)}.torrent`)
+function keepDetails(id: string, file: string | undefined): void {
+  if (!file) return
+  try {
+    mkdirSync(dirname(detailsPath(id)), { recursive: true })
+    writeFileSync(detailsPath(id), Buffer.from(file, 'base64'))
+  } catch {
+    // It's asked for again, as it was the first time.
+  }
+}
+function readDetails(id: string): TorrentSource | undefined {
+  try {
+    return { file: readFileSync(detailsPath(id)).toString('base64') }
+  } catch {
+    return undefined
+  }
+}
+
 /** A link written the same way however it was pasted. */
 export const sameLink = (a: string, b: string): boolean => {
   const norm = (u: string): string => {
@@ -156,15 +201,24 @@ export class Engine {
         if (d.checksum) this.recheck.push(d.id)
       }
       d.speed = 0
+      d.uploadSpeed = undefined
       d.networkSpeeds = {}
       d.connections = 0
+      for (const s of d.sources) s.active = undefined
+      if (d.seeding && d.seeding !== 'paused') d.seeding = 'waiting'
+      if (saved.sealed) d.headers = unseal(saved.sealed)
       this.jobs.set(d.id, {
         d,
         partPath: saved.partPath,
         filled: decode(saved.filled),
         order: saved.order,
-        torrent: saved.torrent
+        torrent: saved.torrent,
+        existed: saved.existed,
+        sealed: saved.sealed ?? seal(d.headers)
       })
+      // A finished download doesn't need its sign-in details any more.
+      if (d.status === 'done' && d.checksum?.result !== 'mismatch')
+        this.dropHeaders(this.jobs.get(d.id)!)
       this.nextOrder = Math.max(this.nextOrder, saved.order + 1)
     }
     networks.onChange(() => {
@@ -202,7 +256,9 @@ export class Engine {
   private save(): void {
     this.file.write(
       [...this.jobs.values()].map((j) => ({
-        d: j.d,
+        d: j.sealed ? { ...j.d, headers: undefined } : j.d,
+        sealed: j.sealed,
+        existed: j.existed,
         partPath: j.partPath,
         // What's safely on disk (a running download's table runs ahead of that).
         filled: encode(j.filled),
@@ -210,6 +266,18 @@ export class Engine {
         torrent: j.torrent
       }))
     )
+  }
+
+  private forget(id: string): void {
+    this.jobs.delete(id)
+    rmSync(detailsPath(id), { force: true })
+  }
+
+  private dropHeaders(job: Job): void {
+    if (!job.d.headers) return
+    job.d.headers = undefined
+    job.d.headersRemoved = true
+    job.sealed = undefined
   }
 
   /** Keeps a web download's note in step with what's on disk. */
@@ -254,9 +322,10 @@ export class Engine {
     return network
   }
 
-  async check(url: string, headers: Record<string, string> = {}): Promise<LinkInfo> {
+  /** Looks at a link. `home` is the link the headers were given for, when it's another one. */
+  async check(url: string, headers: Record<string, string> = {}, home = url): Promise<LinkInfo> {
     try {
-      return await checkLink(this.probeNetwork(), url, headers)
+      return await checkLink(this.probeNetwork(), url, headers, undefined, home)
     } catch (error) {
       // In words for the user ("The server’s name couldn’t be found", not "ENOTFOUND").
       throw new Error(describe(error), { cause: error })
@@ -276,7 +345,11 @@ export class Engine {
     // Not in the list, but something by that name is already where it would be saved.
     const name = place?.name || info?.name
     if (!name) return undefined
-    const path = join(place?.folder || this.settings.get().folder, safeName(name))
+    // A torrent's files are saved under its own name (checked when it was read).
+    const path = join(
+      place?.folder || this.settings.get().folder,
+      place?.torrent ? name : safeName(name)
+    )
     if (this.taken(path)) return undefined
     // A torrent's folder (or file): carrying on checks every piece against the torrent.
     if (place?.torrent)
@@ -407,7 +480,8 @@ export class Engine {
       d,
       partPath: path + PART_SUFFIX,
       order: this.nextOrder++,
-      filled: resume && table ? Array.from(table.filled) : undefined
+      filled: resume && table ? Array.from(table.filled) : undefined,
+      sealed: seal(d.headers)
     }
     this.jobs.set(d.id, job)
     // "Now" goes ahead of the queue, but still counts towards how many run at once.
@@ -425,10 +499,17 @@ export class Engine {
     const t = request.torrent!
     const s = this.settings.get()
     let folder = request.folder || s.folder
-    const name = safeName(t.info.name)
+    // Its own name: what its files are saved under.
+    const name = t.info.name
+    const problem = unsafeNames(
+      name,
+      t.info.files.map((f) => f.path)
+    )
+    if (problem) throw new Error(problem)
     // Never mix with something already there (a folder of its own instead), unless asked to
     // carry on from it: then every piece already there is checked against the torrent.
     const carryOn = request.existing === 'continue' && !this.taken(join(folder, name))
+    const existed = carryOn && existsSync(join(folder, name))
     if (!carryOn && (existsSync(join(folder, name)) || this.taken(join(folder, name))))
       folder = uniquePath(folder, name, this.taken)
     const files = t.files && t.files.length < t.info.files.length ? t.files : undefined
@@ -472,6 +553,7 @@ export class Engine {
       d,
       partPath: d.path,
       order: this.nextOrder++,
+      existed: existed || undefined,
       torrent: { source: t.source, files }
     }
     this.jobs.set(d.id, job)
@@ -490,7 +572,7 @@ export class Engine {
     if (d.status === 'done') throw new Error('That download has finished')
     const existing = d.sources.find((s) => sameLink(s.url, url))
     if (existing && !existing.removed && !existing.dropped) return d
-    const info = await this.check(url, d.headers)
+    const info = await this.check(url, d.headers, d.url)
     let dropped: string | undefined
     if (info.size !== d.size) dropped = 'This link has a file of a different size'
     else if (d.ranged && !info.ranged) dropped = 'This link can’t send parts of the file'
@@ -503,7 +585,10 @@ export class Engine {
     if (existing) {
       existing.removed = undefined
       existing.dropped = dropped
-    } else d.sources.push({ url, dropped })
+      existing.expired = existing.unreachable = undefined
+      existing.etag = info.etag
+      existing.lastModified = info.lastModified
+    } else d.sources.push({ url, dropped, etag: info.etag, lastModified: info.lastModified })
     job.transfer?.sourcesChanged()
     this.changed()
     if (dropped) throw new Error(dropped)
@@ -656,8 +741,9 @@ export class Engine {
 
   /** A torrent's files to fetch (indexes). Taking some out keeps what they have on disk; adding
    * files to a finished torrent sends it back to fetch them. */
-  setTorrentFiles(id: string, chosen: number[]): void {
+  async setTorrentFiles(id: string, chosen: number[]): Promise<void> {
     const job = this.job(id)
+    await this.stopSeeding(job)
     const d = job.d
     if (d.kind !== 'torrent' || !d.files || !job.torrent) return
     const valid = [...new Set(chosen)]
@@ -674,6 +760,7 @@ export class Engine {
     if (job.transfer instanceof TorrentTransfer) job.transfer.select(job.torrent.files)
     // More to fetch on a finished torrent: back to the queue to get it.
     if (d.status === 'done' && d.received < d.size) {
+      job.existed = true
       d.status = 'queued'
       d.finishedAt = undefined
       this.tick()
@@ -698,20 +785,40 @@ export class Engine {
     const job = this.job(id)
     clearTimeout(job.retryTimer)
     await this.stopAs(job, 'paused')
-    this.jobs.delete(id)
+    this.forget(id)
     if (job.d.status !== 'done') {
-      await rm(job.partPath, { force: true, recursive: job.d.kind === 'torrent' }).catch(() => {})
-      await this.removeNote(job)
+      if (job.d.kind === 'torrent') {
+        if (!job.existed) await this.deleteTorrentFiles(job.d)
+      } else {
+        await rm(job.partPath, { force: true }).catch(() => {})
+        await this.removeNote(job)
+      }
     }
     this.changed()
     this.tick()
+  }
+
+  /** Deletes a torrent's own files, then its folders that are left empty: anything else in them
+   * is the user's. */
+  private async deleteTorrentFiles(d: Download): Promise<void> {
+    const files = d.files ?? []
+    const folders = new Set<string>()
+    for (const f of files) {
+      const path = files.length > 1 ? join(d.path, f.name) : join(d.folder, f.name)
+      if (path !== d.path && !path.startsWith(d.path + sep)) continue
+      await rm(path, { force: true }).catch(() => {})
+      for (let dir = dirname(path); dir.startsWith(d.path); dir = dirname(dir)) folders.add(dir)
+    }
+    for (const dir of [...folders].sort((a, b) => b.length - a.length))
+      await rmdir(dir).catch(() => {})
   }
 
   /** Off the list; a finished file stays where it is (or goes to the Trash with `trash`). */
   async remove(id: string, trash = false): Promise<void> {
     const job = this.job(id)
     if (job.d.status !== 'done') return this.cancel(id)
-    this.jobs.delete(id)
+    await this.stopSeeding(job)
+    this.forget(id)
     if (trash && existsSync(job.d.path)) await this.trash(job.d.path)
     this.changed()
   }
@@ -730,6 +837,7 @@ export class Engine {
     const path = join(d.folder, name)
     if (existsSync(path) || existsSync(path + PART_SUFFIX) || this.taken(path))
       throw new Error(`There’s already something called ${name} in that folder`)
+    await this.stopSeeding(job)
     // A running download lets go of its file first, then carries on.
     const wasRunning = job.running !== undefined
     if (wasRunning) await this.stopAs(job, 'queued')
@@ -770,13 +878,17 @@ export class Engine {
   }
 
   clearFinished(): void {
-    for (const [id, job] of this.jobs) if (job.d.status === 'done') this.jobs.delete(id)
+    for (const [id, job] of this.jobs)
+      if (job.d.status === 'done' && !job.d.seeding) this.forget(id)
     this.changed()
   }
 
   /** Starts over from nothing: a failed checksum, or the file changed on the server. */
   async restart(id: string): Promise<void> {
     const job = this.job(id)
+    if (job.d.headersRemoved)
+      throw new Error('This download needs a sign-in. Start it again from your browser.')
+    await this.stopSeeding(job)
     clearTimeout(job.retryTimer)
     await this.stopAs(job, 'paused')
     await rm(job.partPath, { force: true }).catch(() => {})
@@ -790,7 +902,7 @@ export class Engine {
     job.d.etag = undefined
     job.d.lastModified = undefined
     if (job.d.checksum) job.d.checksum.result = undefined
-    for (const s of job.d.sources) if (!s.removed) s.dropped = undefined
+    for (const s of job.d.sources) if (!s.removed) s.dropped = s.expired = s.unreachable = undefined
     job.d.status = 'queued'
     job.partPath = job.d.path + PART_SUFFIX
     this.prioritize(job)
@@ -804,6 +916,9 @@ export class Engine {
         .filter((j) => ['running', 'waiting', 'queued', 'checking'].includes(j.d.status))
         .map((j) => this.stopAs(j, 'paused'))
     )
+    await Promise.all(
+      [...this.jobs.values()].filter((j) => j.d.seeding).map((j) => this.holdSeed(j, 'paused'))
+    )
     this.changed()
   }
 
@@ -813,6 +928,7 @@ export class Engine {
         job.d.status = 'queued'
         job.d.message = undefined
       }
+      if (job.d.seeding === 'paused') job.d.seeding = 'waiting'
     }
     this.changed()
     this.tick()
@@ -838,7 +954,9 @@ export class Engine {
     this.quitting = true
     if (this.timer) clearInterval(this.timer)
     await Promise.all(
-      [...this.jobs.values()].filter((j) => j.running).map((j) => this.stopAs(j, 'queued'))
+      [...this.jobs.values()].map((j) =>
+        j.running ? this.stopAs(j, 'queued') : j.seed ? this.holdSeed(j, 'waiting') : undefined
+      )
     )
     this.save()
     this.file.flush()
@@ -905,6 +1023,7 @@ export class Engine {
       this.run(job)
       running++
     }
+    const seeding = this.tickSeeds(hours, now)
     // Speeds and progress for the window.
     const totals: Record<string, number> = {}
     for (const job of this.jobs.values()) {
@@ -924,7 +1043,7 @@ export class Engine {
       if (!anyFailed && this.finishedSinceBusy) this.events.allDone()
       this.finishedSinceBusy = false
     }
-    if (running > 0 || this.signature() !== before) this.changed()
+    if (running > 0 || seeding || this.signature() !== before) this.changed()
   }
 
   /** A limited network's speed limit covers web downloads and torrents together. */
@@ -933,6 +1052,7 @@ export class Engine {
     let webBusy = false
     let torrentBusy = false
     for (const job of this.jobs.values()) {
+      if (job.seed) torrentBusy = true
       if (!job.running) continue
       if (job.d.kind === 'torrent') torrentBusy = true
       else {
@@ -941,7 +1061,7 @@ export class Engine {
       }
     }
     this.torrents.setNetworkLimits(
-      this.networks.shareLimits(web, this.torrents.speeds(), webBusy, torrentBusy)
+      this.networks.shareLimits(web, this.torrents.traffic(), webBusy, torrentBusy)
     )
   }
 
@@ -949,7 +1069,8 @@ export class Engine {
   private signature(): string {
     let out = ''
     for (const job of this.jobs.values())
-      out += job.d.id + job.d.status + (job.d.message ?? '') + job.order + ';'
+      out +=
+        job.d.id + job.d.status + (job.d.seeding ?? '') + (job.d.message ?? '') + job.order + ';'
     return out
   }
 
@@ -961,6 +1082,8 @@ export class Engine {
     if (t instanceof TorrentTransfer) {
       // Its live speed, split over the networks in the shares torrent traffic is using them.
       d.speed = t.liveSpeed
+      d.uploadSpeed = t.uploadSpeed
+      d.uploaded = (job.uploadedBefore ?? 0) + t.uploaded
       const shares = this.torrents.speeds()
       const all = Object.values(shares).reduce((a, b) => a + b, 0)
       d.networkSpeeds = {}
@@ -971,6 +1094,7 @@ export class Engine {
       const lanes = Object.values(d.networkSpeeds)
       // The sum of its networks, so the downloads add up to the total.
       d.speed = lanes.length ? lanes.reduce((a, b) => a + b, 0) : t.meter.rate()
+      for (const s of d.sources) s.active = t.connectionsOn(s)
     }
     d.connections = t.connections
     if (t instanceof TorrentTransfer) {
@@ -997,6 +1121,129 @@ export class Engine {
     }
   }
 
+  // ── Seeding ────────────────────────────────────────────────────────────
+
+  /** Shares a torrent: now if it has finished, else once it has. */
+  seed(id: string): void {
+    const job = this.job(id)
+    const d = job.d
+    if (d.kind !== 'torrent') return
+    if (d.status !== 'done') d.keepSeeding = true
+    else if (d.seeding === 'paused') d.seeding = 'waiting'
+    // Started by hand, the limits count from here: they may have been reached already.
+    else if (!d.seeding) this.beginSeeding(job, d.uploaded ?? 0)
+    this.changed()
+    this.tick()
+  }
+
+  async stopSeed(id: string): Promise<void> {
+    const job = this.job(id)
+    if (job.d.status !== 'done') job.d.keepSeeding = false
+    else await this.stopSeeding(job)
+    this.changed()
+  }
+
+  private beginSeeding(job: Job, from: number): void {
+    job.d.seeding = 'waiting'
+    job.d.seedMs = 0
+    job.d.seedFrom = from
+    job.d.seedNote = undefined
+  }
+
+  /** Stops sharing it; its files are closed once this resolves. */
+  private async stopSeeding(job: Job, note?: string): Promise<void> {
+    if (!job.d.seeding) return job.seedEnded
+    job.d.seedNote = note
+    await this.holdSeed(job, undefined)
+  }
+
+  /** Stops the transfer but leaves it to be shared again later (unless `next` is unset). */
+  private async holdSeed(job: Job, next: Download['seeding']): Promise<void> {
+    job.d.seeding = next
+    const { seed } = job
+    job.seed = undefined
+    await seed?.stop()
+    await job.seedEnded
+  }
+
+  private startSeed(job: Job): void {
+    const d = job.d
+    const seed = new TorrentTransfer(
+      this.torrents,
+      d.id,
+      readDetails(d.id) ?? job.torrent!.source,
+      d.folder,
+      job.torrent!.files,
+      d.received,
+      true
+    )
+    const before = d.uploaded ?? 0
+    job.seed = seed
+    job.uploadedBefore = before
+    d.seeding = 'checking'
+    job.seedEnded = seed
+      .run()
+      .then(
+        () => undefined,
+        (error: unknown) => {
+          // It stopped by itself.
+          d.seeding = undefined
+          d.seedNote = `Stopped seeding: ${describe(error)}`
+        }
+      )
+      .then(() => {
+        if (this.jobs.has(d.id)) keepDetails(d.id, seed.file)
+        d.uploaded = before + seed.uploaded
+        d.uploadSpeed = undefined
+        d.connections = 0
+        if (job.seed === seed) job.seed = undefined
+        job.seedEnded = undefined
+        this.changed()
+      })
+  }
+
+  private seedsAt = Date.now()
+
+  /** Once a second: starts and stops sharing torrents. They don't take a place in the queue.
+   * Says whether any are shared now. */
+  private tickSeeds(hours: boolean, now: number): boolean {
+    // Not the time the computer was asleep.
+    const passed = Math.min(2000, Math.max(0, now - this.seedsAt))
+    this.seedsAt = now
+    const s = this.settings.get()
+    let any = false
+    for (const job of this.jobs.values()) {
+      const d = job.d
+      if (!d.seeding || d.seeding === 'paused' || d.status !== 'done' || job.running) continue
+      if (!hours) {
+        void this.holdSeed(job, 'waiting')
+        continue
+      }
+      any = true
+      const { seed } = job
+      if (!seed) {
+        // Once the last one has let go of the files.
+        if (!job.seedEnded) this.startSeed(job)
+        continue
+      }
+      d.uploaded = (job.uploadedBefore ?? 0) + seed.uploaded
+      d.uploadSpeed = seed.uploadSpeed
+      d.connections = seed.connections
+      if (this.networks.allowed().length === 0) d.seeding = 'waiting'
+      else d.seeding = seed.seeding ? 'seeding' : 'checking'
+      if (d.seeding !== 'seeding') continue
+      d.seedMs = (d.seedMs ?? 0) + passed
+      if (s.seedRatio > 0 && d.uploaded - (d.seedFrom ?? 0) >= s.seedRatio * (d.size ?? 0))
+        void this.stopSeeding(job, `Finished seeding: reached ratio ${s.seedRatio}`)
+      else if (s.seedHours > 0 && d.seedMs >= s.seedHours * 3_600_000)
+        void this.stopSeeding(
+          job,
+          `Finished seeding: ${s.seedHours} hour${s.seedHours === 1 ? '' : 's'} passed`
+        )
+    }
+    return any
+  }
+
   /** Still fetching, so it can go back to wait. Not one that's finishing (being moved into
    * place or checked against its checksum). */
   private stoppable(job: Job): boolean {
@@ -1016,10 +1263,12 @@ export class Engine {
       job.running = undefined
       job.transfer = undefined
       d.speed = 0
+      d.uploadSpeed = undefined
       d.networkSpeeds = {}
       d.connections = 0
       d.eta = undefined
       if (d.packets) d.packets.active = 0
+      for (const s of d.sources) s.active = undefined
       this.changed()
       this.tick()
     })
@@ -1029,6 +1278,12 @@ export class Engine {
     const d = job.d
     try {
       if (d.kind === 'torrent') return await this.runTorrent(job)
+      // One that couldn't be reached last time may be back.
+      for (const s of d.sources)
+        if (s.unreachable && !s.removed) s.dropped = s.unreachable = undefined
+      // No link is left: the ones that expired get another try (a server can refuse for a while).
+      if (d.sources.every((s) => s.dropped || s.removed))
+        for (const s of d.sources) if (s.expired && !s.removed) s.dropped = s.expired = undefined
       if (job.filled && d.ranged) await this.checkUnchanged(job)
       const transfer = new WebTransfer(
         {
@@ -1039,6 +1294,7 @@ export class Engine {
           filled: job.filled,
           sources: d.sources,
           headers: d.headers ?? {},
+          home: d.url,
           perNetwork: d.perNetwork
         },
         {
@@ -1107,7 +1363,13 @@ export class Engine {
       d.received
     )
     job.transfer = transfer
-    const result = await transfer.run()
+    job.uploadedBefore = d.uploaded ?? 0
+    let result: 'done' | 'stopped'
+    try {
+      result = await transfer.run()
+    } finally {
+      d.uploaded = job.uploadedBefore + transfer.uploaded
+    }
     d.received = transfer.received
     if (result === 'stopped') {
       d.status = job.stopAs ?? 'paused'
@@ -1123,24 +1385,57 @@ export class Engine {
     d.retries = undefined
     d.message = undefined
     this.finishedSinceBusy = true
+    keepDetails(d.id, transfer.file)
+    if (d.keepSeeding ?? this.settings.get().seedAfter) this.beginSeeding(job, 0)
     this.events.finished(d)
   }
 
-  /** Resuming: the file on the server must still be the one we have part of. */
+  /** Resuming: every link must still have the file we have part of, or the two would be mixed.
+   * Ones that have expired or have another file are dropped. */
   private async checkUnchanged(job: Job): Promise<void> {
     const d = job.d
-    const info = await this.check(
-      d.sources.find((s) => !s.dropped && !s.removed)?.url ?? d.url,
-      d.headers
-    )
-    const changed =
-      info.size !== d.size ||
-      (strongEtag(d.etag) &&
-        strongEtag(info.etag) &&
-        strongEtag(d.etag) !== strongEtag(info.etag)) ||
-      (d.lastModified && info.lastModified && d.lastModified !== info.lastModified)
-    if (changed)
-      throw new DownloadError('The file changed on the server since this download started', 'fatal')
+    const changedMessage = 'The file changed on the server since this download started'
+    let last: unknown = new DownloadError('None of the links work', 'source')
+    let good = false
+    for (const source of d.sources) {
+      if (source.dropped || source.removed) continue
+      const own = source.url === d.url
+      let info: LinkInfo
+      try {
+        info = await this.check(source.url, d.headers, d.url)
+      } catch (error) {
+        const cause = (error as Error).cause
+        const expired = cause instanceof DownloadError && cause.expired
+        if (own && !expired) throw error
+        source.dropped = describe(cause)
+        if (expired) source.expired = true
+        else source.unreachable = true
+        last = error
+        continue
+      }
+      // A backup is compared with what it had when it was added. Ones added before Mascot kept
+      // that are compared with the main link, as when they were added.
+      const kept = own || source.etag || source.lastModified
+      const was = own || !kept ? d : source
+      const [a, b] = [strongEtag(was.etag), strongEtag(info.etag)]
+      const dates = was.lastModified && info.lastModified
+      const tagDiffers = !!a && !!b && a !== b
+      const dateDiffers = !!dates && was.lastModified !== info.lastModified
+      const changed =
+        info.size !== d.size || (kept ? tagDiffers || dateDiffers : tagDiffers && dateDiffers)
+      if (own && changed) throw new DownloadError(changedMessage, 'fatal')
+      if (changed) {
+        source.dropped = 'This link has a different version of the file'
+        last = new DownloadError(changedMessage, 'fatal')
+      } else if (!own && !(a && b) && !dates) {
+        source.dropped = 'This link can’t show whether its file has changed'
+        last = new DownloadError(
+          'The backup link can’t show whether its file changed on the server',
+          'fatal'
+        )
+      } else good = true
+    }
+    if (!good) throw last
   }
 
   private async finish(job: Job): Promise<void> {
@@ -1148,6 +1443,7 @@ export class Engine {
     let path = d.path
     if (existsSync(path)) path = uniquePath(dirname(path), basename(path), this.taken)
     await rename(job.partPath, path)
+    await markFromWeb(path)
     await this.removeNote(job)
     d.path = path
     d.name = basename(path)
@@ -1160,6 +1456,8 @@ export class Engine {
       const actual = await hashFile(path, d.checksum.algorithm)
       d.checksum.result = actual === d.checksum.expected ? 'match' : 'mismatch'
     }
+    // Its sign-in details aren't needed any more, unless it has to be downloaded again.
+    if (d.checksum?.result !== 'mismatch') this.dropHeaders(job)
     d.status = 'done'
     d.finishedAt = Date.now()
     d.priority = undefined

@@ -253,7 +253,7 @@ export class Networks {
     return [limiter, this.total]
   }
 
-  /** Bytes arrived over a network: counted for data used and its data limit. */
+  /** Bytes used on a network (torrents also send): counted for data used and its data limit. */
   received(id: string, bytes: number): void {
     const day = dayKey()
     const today = (this.usage.days[day] ??= {})

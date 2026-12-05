@@ -12,6 +12,7 @@ import type {
 } from '../../shared/torrent'
 import { DownloadError } from '../engine/errors'
 import { SpeedMeter } from '../engine/meter'
+import { log, logProblem } from '../log'
 import { testMode } from '../net/adapters'
 
 type Listener = (message: FromWorker) => void
@@ -24,8 +25,10 @@ export class TorrentHub {
   private lastNetworks: ToWorker | null = null
   private lastLimit: ToWorker | null = null
   private lastNetworkLimits: ToWorker | null = null
-  /** Bytes/s per network over torrents, for the speed graph. */
-  readonly meters = new Map<string, SpeedMeter>()
+  private lastUploadLimit: ToWorker | null = null
+  /** Bytes/s per network received over torrents (for the speed graph), and sent. */
+  private readonly meters = new Map<string, SpeedMeter>()
+  private readonly sentMeters = new Map<string, SpeedMeter>()
 
   constructor(private readonly onUsage: (adapterId: string, bytes: number) => void) {}
 
@@ -37,16 +40,22 @@ export class TorrentHub {
     })
     child.on('message', (message: FromWorker) => {
       if (message.type === 'usage') {
-        for (const [id, bytes] of Object.entries(message.bytes)) {
-          this.onUsage(id, bytes)
-          let meter = this.meters.get(id)
-          if (!meter) this.meters.set(id, (meter = new SpeedMeter(3000)))
-          meter.add(bytes)
-        }
+        for (const [meters, counts] of [
+          [this.meters, message.bytes],
+          [this.sentMeters, message.sent]
+        ] as const)
+          for (const [id, bytes] of Object.entries(counts)) {
+            this.onUsage(id, bytes)
+            let meter = meters.get(id)
+            if (!meter) meters.set(id, (meter = new SpeedMeter(3000)))
+            meter.add(bytes)
+          }
       }
+      if (message.type === 'problem') return logProblem('torrents', new Error(message.message))
       for (const listener of this.listeners) listener(message)
     })
-    child.on('exit', () => {
+    child.on('exit', (code) => {
+      log(`Torrent process ended (${code})`)
       this.child = null
       // Anything running there has stopped.
       for (const listener of this.listeners)
@@ -56,6 +65,7 @@ export class TorrentHub {
     if (this.lastNetworks) child.postMessage(this.lastNetworks)
     if (this.lastLimit) child.postMessage(this.lastLimit)
     if (this.lastNetworkLimits) child.postMessage(this.lastNetworkLimits)
+    if (this.lastUploadLimit) child.postMessage(this.lastUploadLimit)
     return child
   }
 
@@ -86,6 +96,13 @@ export class TorrentHub {
     this.child?.postMessage(this.lastLimit)
   }
 
+  /** How fast all torrents together may upload (bytes/s; 0 for no limit). */
+  setUploadLimit(rate: number): void {
+    if (this.lastUploadLimit?.type === 'uploadLimit' && this.lastUploadLimit.rate === rate) return
+    this.lastUploadLimit = { type: 'uploadLimit', rate }
+    this.child?.postMessage(this.lastUploadLimit)
+  }
+
   /** Each network's own speed limit, for the connections torrents make on it. */
   setNetworkLimits(rates: Record<string, number>): void {
     const message: ToWorker = { type: 'networkLimits', rates }
@@ -100,6 +117,13 @@ export class TorrentHub {
       const rate = meter.rate()
       if (rate > 0) out[id] = rate
     }
+    return out
+  }
+
+  /** Bytes/s per network both ways: what counts towards a network's speed limit. */
+  traffic(): Record<string, number> {
+    const out = this.speeds()
+    for (const [id, meter] of this.sentMeters) out[id] = (out[id] ?? 0) + meter.rate()
     return out
   }
 
@@ -119,13 +143,17 @@ export class TorrentHub {
   }
 }
 
-/** A torrent download in progress: the same shape the download list uses for web downloads. */
+/** A torrent being downloaded (or, with `seed`, only shared): the same shape the download list uses for web downloads. */
 export class TorrentTransfer {
   readonly table = null
   readonly meter = new SpeedMeter()
   received = 0
   private progress: TorrentProgress | null = null
   private stopping = false
+  /** Its files have been checked, and it's sharing them. */
+  seeding = false
+  /** A magnet link's .torrent, once known. */
+  file?: string
 
   constructor(
     private readonly hub: TorrentHub,
@@ -133,7 +161,8 @@ export class TorrentTransfer {
     private readonly source: TorrentSource,
     private readonly folder: string,
     private files: number[] | undefined,
-    initialReceived: number
+    initialReceived: number,
+    private readonly seed = false
   ) {
     this.received = initialReceived
   }
@@ -145,6 +174,16 @@ export class TorrentTransfer {
   /** Bytes/s arriving from peers now (pieces count as they come, not once checked). */
   get liveSpeed(): number {
     return this.progress?.speed ?? 0
+  }
+
+  /** Bytes/s being sent to other people now. */
+  get uploadSpeed(): number {
+    return this.progress?.uploadSpeed ?? 0
+  }
+
+  /** Bytes sent to other people since this run started. */
+  get uploaded(): number {
+    return this.progress?.uploaded ?? 0
   }
 
   get pieces(): TorrentProgress['pieces'] | undefined {
@@ -173,7 +212,7 @@ export class TorrentTransfer {
   run(): Promise<'done' | 'stopped'> {
     return new Promise((resolve, reject) => {
       const stop = this.hub.on((m) => {
-        if (m.type === 'usage' || m.type === 'info') return
+        if (m.type === 'usage' || m.type === 'info' || m.type === 'problem') return
         if (m.id !== this.id && m.id !== '*') return
         if (m.type === 'progress') {
           // Still checking the data it has (after a restart): keep showing what it had.
@@ -187,6 +226,11 @@ export class TorrentTransfer {
           this.progress = m.progress
           return
         }
+        if (m.type === 'done' || m.type === 'seeding') this.file = m.file
+        if (m.type === 'seeding') {
+          this.seeding = true
+          return
+        }
         stop()
         if (m.type === 'done') resolve('done')
         else if (m.type === 'stopped' || this.stopping) resolve('stopped')
@@ -197,7 +241,8 @@ export class TorrentTransfer {
         id: this.id,
         source: this.source,
         folder: this.folder,
-        files: this.files
+        files: this.files,
+        seed: this.seed
       })
     })
   }

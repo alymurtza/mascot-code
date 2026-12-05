@@ -49,6 +49,10 @@ function defaults(): Settings {
     runAtOnceUnlimited: false,
     afterAll: 'notify',
     speedLimit: 0,
+    torrentUploadLimit: 0,
+    seedAfter: false,
+    seedRatio: 1,
+    seedHours: 24,
     slowMode: false,
     hours: defaultHours(),
     limitWindow: defaultLimitWindow(),
@@ -106,6 +110,11 @@ export function clean(raw: Partial<Settings>, base: Settings = defaults()): Sett
   if (raw.afterAll && ['notify', 'sleep', 'shutdown', 'nothing'].includes(raw.afterAll))
     s.afterAll = raw.afterAll
   if (raw.speedLimit !== undefined) s.speedLimit = num(raw.speedLimit, 0, 1e12, 0)
+  if (raw.torrentUploadLimit !== undefined)
+    s.torrentUploadLimit = num(raw.torrentUploadLimit, 0, 1e12, 0)
+  if (typeof raw.seedAfter === 'boolean') s.seedAfter = raw.seedAfter
+  if (raw.seedRatio !== undefined) s.seedRatio = num(raw.seedRatio, 0, 1000, s.seedRatio)
+  if (raw.seedHours !== undefined) s.seedHours = num(raw.seedHours, 0, 10_000, s.seedHours)
   if (typeof raw.slowMode === 'boolean') s.slowMode = raw.slowMode
   if (raw.hours) {
     const h = { ...s.hours, ...raw.hours }

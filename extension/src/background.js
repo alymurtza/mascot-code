@@ -142,10 +142,10 @@ async function describe(url, item = {}) {
   }
 }
 
-/** Keeps a download until Mascot opens. */
-async function hold(download, site) {
+/** Keeps a download until Mascot opens. Its cookies aren't kept: they're read again then. */
+async function hold({ cookies: _, ...download }, site) {
   const { waiting } = await load()
-  // The same link again: kept once, with the newest cookies.
+  // The same link again: kept once.
   const same = waiting.find((w) => w.url === download.url)
   if (same) {
     Object.assign(same, download)
@@ -179,7 +179,7 @@ function flush() {
         const download = {
           url: w.url,
           referrer: w.referrer,
-          cookies: w.cookies,
+          cookies: (await cookiesFor(w.url)) || undefined,
           filename: w.filename,
           size: w.size
         }
@@ -288,6 +288,8 @@ const MENUS = [
   { id: 'mascot-audio', title: 'Download audio with Mascot', contexts: ['audio'] }
 ]
 api.runtime.onInstalled.addListener(() => {
+  // Earlier versions kept cookies with waiting downloads.
+  void load().then(({ waiting }) => save({ waiting: waiting.map(({ cookies: _, ...w }) => w) }))
   for (const menu of MENUS) api.contextMenus.create(menu)
   api.alarms.create('mascot-flush', { periodInMinutes: 1 })
   void refreshIcon()

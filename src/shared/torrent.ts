@@ -20,10 +20,20 @@ export interface TorrentInfo {
 export type ToWorker =
   | { type: 'networks'; adapters: Adapter[]; bindDevices: boolean }
   | { type: 'limit'; rate: number }
+  /** How fast all torrents together may upload (bytes/s; 0 for no limit). */
+  | { type: 'uploadLimit'; rate: number }
   /** Each network's own speed limit (bytes/s; networks without one are left out). */
   | { type: 'networkLimits'; rates: Record<string, number> }
   | { type: 'info'; req: number; source: TorrentSource; tmp: string }
-  | { type: 'start'; id: string; source: TorrentSource; folder: string; files?: number[] }
+  /** `seed`: only shares the files (complete already), and never downloads. */
+  | {
+      type: 'start'
+      id: string
+      source: TorrentSource
+      folder: string
+      files?: number[]
+      seed?: boolean
+    }
   | { type: 'stop'; id: string }
   /** Change which files are fetched (indexes; all when unset) while it runs. */
   | { type: 'select'; id: string; files?: number[] }
@@ -32,6 +42,9 @@ export interface TorrentProgress {
   received: number
   size: number
   speed: number
+  /** Bytes/s being sent to other people now, and bytes sent since this run started. */
+  uploadSpeed: number
+  uploaded: number
   peers: number
   pieces: { total: number; done: number; active: number }
   /** Bytes on disk for each file, in the torrent's order. */
@@ -41,8 +54,13 @@ export interface TorrentProgress {
 export type FromWorker =
   | { type: 'info'; req: number; info?: TorrentInfo; error?: string }
   | { type: 'progress'; id: string; progress: TorrentProgress }
-  | { type: 'done'; id: string }
+  /** `file`: a magnet link's .torrent, so it can be seeded without asking others for it. */
+  | { type: 'done'; id: string; file?: string }
+  /** Its files have been checked, and it's sharing them. */
+  | { type: 'seeding'; id: string; file?: string }
   | { type: 'stopped'; id: string }
   | { type: 'error'; id: string; message: string }
-  /** Bytes received per network since the last report. */
-  | { type: 'usage'; bytes: Record<string, number> }
+  /** A problem for the log. */
+  | { type: 'problem'; message: string }
+  /** Bytes received and sent per network since the last report. */
+  | { type: 'usage'; bytes: Record<string, number>; sent: Record<string, number> }

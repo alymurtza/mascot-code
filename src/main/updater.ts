@@ -5,6 +5,7 @@
  */
 import { app } from 'electron'
 import type { UpdateState } from '../shared/api'
+import { logProblem } from './log'
 
 const FIRST_CHECK_MS = 15_000
 const EVERY_MS = 6 * 3600_000
@@ -57,7 +58,7 @@ export class Updates {
       if (!found) throw new Error('The updater couldn’t be loaded')
       autoUpdater = found
     } catch (error) {
-      console.error('[mascot] updates failed to load', error)
+      logProblem('updates failed to load', error)
       this.set({ status: 'error', message: error instanceof Error ? error.message : String(error) })
       return
     }

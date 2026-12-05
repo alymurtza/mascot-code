@@ -1,19 +1,18 @@
 import { existsSync } from 'node:fs'
 import { extname, join } from 'node:path'
 
-const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/i
+const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)|^desktop\.ini$/i
 
 /** A name that is safe to save under on every system. */
 export function safeName(raw: string): string {
   let name = raw
+    // Also marks that change the direction of text: they can make "gpj.exe" read as "exe.jpg".
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f<>:"/\\|?*]/g, '_')
+    .replace(/[\u0000-\u001f<>:"/\\|?*\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '_')
     .replace(/[. ]+$/, '')
     .trim()
   if (!name) name = 'download'
-  const dot = name.lastIndexOf('.')
-  const stem = dot > 0 ? name.slice(0, dot) : name
-  if (RESERVED.test(stem)) name = '_' + name
+  if (RESERVED.test(name)) name = '_' + name
   if (Buffer.byteLength(name) > 200) {
     const ext = extname(name).slice(0, 20)
     // Whole characters only (an emoji is two code units).

@@ -1,6 +1,6 @@
 import type { JSX } from 'react'
 import { networkColors } from '../colors'
-import { speedParts } from '../format'
+import { speedParts, uploadSpeed } from '../format'
 import { Icon } from '../icons'
 import { openAdding, set, useApp, type Page } from '../store'
 
@@ -21,6 +21,7 @@ export function Sidebar(): JSX.Element {
   }
   const inUse = networks.filter((n) => n.status === 'in-use' || n.status === 'covering')
   const standby = networks.filter((n) => n.status === 'standby')
+  const seeding = downloads.filter((d) => d.seeding === 'seeding')
   return (
     <aside className="side">
       <button className="add" type="button" onClick={openAdding}>
@@ -62,6 +63,29 @@ export function Sidebar(): JSX.Element {
             </span>
           </div>
         ))}
+        {seeding.length > 0 && (
+          <>
+            <div className="label" style={{ marginTop: 6 }}>
+              Seeding
+            </div>
+            {seeding.slice(0, 3).map((d) => (
+              <button
+                key={d.id}
+                type="button"
+                className="row seed"
+                title={d.name}
+                aria-label={`Show ${d.name}, seeding`}
+                onClick={() => set({ page: 'downloads', focus: d.id })}
+              >
+                <span className="seed-name">{d.name}</span>
+                <span className="muted num" style={{ marginLeft: 'auto', fontSize: 12 }}>
+                  {d.uploadSpeed ? uploadSpeed(d.uploadSpeed, settings.speedUnit) : '—'}
+                </span>
+              </button>
+            ))}
+            {seeding.length > 3 && <div className="muted">and {seeding.length - 3} more</div>}
+          </>
+        )}
         {standby.map((n) => (
           <div className="row" key={n.id}>
             <span className="dot" style={{ background: 'var(--faint)', color: 'var(--faint)' }} />
