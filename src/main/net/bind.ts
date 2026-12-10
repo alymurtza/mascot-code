@@ -105,11 +105,6 @@ function socketAddress(address: string, port: number, v6: boolean): Buffer {
   return buf
 }
 
-/** Whether binding to devices can work here at all. */
-export function canBindDevices(): boolean {
-  return loadLibc() !== null
-}
-
 /** A TCP connection to address:port through `device`; null if the device can't be bound. */
 export function connectOnDevice(
   device: string,

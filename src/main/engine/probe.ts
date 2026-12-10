@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http'
 import type { LinkInfo } from '../../shared/download'
 import type { Adapter } from '../../shared/network'
+import { namesThisComputer } from '../net/connect'
 import { Connection } from '../net/http'
 import { DownloadError, httpError } from './errors'
 import { nameFromDisposition, nameFromUrl, safeName } from './names'
@@ -58,6 +59,12 @@ export async function follow(
       if (target.protocol === 'https:' && next.protocol === 'http:')
         throw new DownloadError(
           'This secure link leads to one that isn’t (http), so it wasn’t followed',
+          'source'
+        )
+      // A site can't send Mascot to programs on this computer.
+      if (namesThisComputer(next.hostname) && !namesThisComputer(target.hostname))
+        throw new DownloadError(
+          'This link leads to a program on this computer, so it wasn’t followed',
           'source'
         )
       current = next.toString()

@@ -14,7 +14,6 @@ export function WaitingPanel(): JSX.Element | null {
     const all = links.map((o) => ({ link: o.url!.trim(), headers: o.headers }))
     addInBackground(all, {
       folder: null,
-      sortByType: false,
       when: 'now',
       perNetwork: 'auto',
       group:

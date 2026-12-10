@@ -108,14 +108,32 @@ export interface Api {
   /** Opens the list of open-source software Mascot includes, and their licences. */
   openLicenses(): Promise<void>
   readClipboard(): Promise<string>
-  fileExists(path: string): Promise<boolean>
   cancelAfterAll(): Promise<void>
   /** When the browser extension last checked in (0: never). */
   extensionSeen(): Promise<number>
   /** Whether a browser on this computer has the extension (found in its profile folders). */
   extensionInstalled(): Promise<'yes' | 'no' | 'unknown'>
+  /** Opens the Add download window, or brings it to the front. */
+  openAddWindow(): Promise<void>
+  /** Closes the Add download window (it was added, cancelled or moved aside). */
+  closeAddWindow(): Promise<void>
+  /** The Add download window, as tall as what it shows (within the screen). */
+  fitAddWindow(height: number): Promise<void>
+  /** Passes a message between the main window and the Add download window. */
+  addRelay(message: AddMessage): Promise<void>
+  /** Opens (or, open there already, closes) which networks are in use, in a small window of its
+   * own by `anchor` (a box in the calling page): it can reach past Mascot's edges and is kept on
+   * the screen. Answers whether it's open now. */
+  toggleNetworksPop(anchor: PopAnchor, side: 'above' | 'below'): Promise<boolean>
+  hideNetworksPop(): Promise<void>
+  /** The networks pop-up's window: the most room it has on this screen. */
+  networksPopRoom(): Promise<PopRoom>
+  /** The networks pop-up's window, as big as what it shows. */
+  fitNetworksPop(width: number, height: number): Promise<void>
   /** Tests only: change the fake network adapters. */
   testSetAdapters(spec: string): Promise<void>
+  /** Tests only: whether the networks pop-up is open (test windows are never shown). */
+  testPopOpen(): Promise<boolean>
   /** Tests only: what the tray and taskbar show. */
   testTray(): Promise<{
     text?: string
@@ -149,14 +167,40 @@ export interface UpdateState {
   percent?: number
   checkedAt?: number
   message?: string
+  /** The new version was downloaded but its signature didn't check out, so it won't be installed. */
+  refused?: boolean
   /** Where updates come from instead, when Mascot came from an app store. */
   store?: string
 }
+
+/** Between the main window, which keeps the links to add, and the Add download window. The
+ * main window sends what to show; the Add download window sends back what was done. */
+export type AddMessage =
+  | { to: 'add'; adding: unknown; offers: unknown[] }
+  | { to: 'main'; do: 'hello' | 'close' | 'hide' }
+  | { to: 'main'; do: 'show'; id: string }
+  | { to: 'main'; do: 'toast'; text: string }
+  | { to: 'main'; do: 'background'; links: unknown[]; options: unknown; all: boolean }
+
+export interface PopAnchor {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+export interface PopRoom {
+  maxWidth: number
+  maxHeight: number
+}
+/** Clear space around the networks pop-up inside its window, for its shadow. */
+export const POP_PAD = 24
 
 export interface Events {
   windowState: WindowState
   downloads: Download[]
   networks: NetworkView[]
+  /** Bytes per second Mascot writes to and reads from the drive. */
+  drive: { writes: number; reads: number }
   settings: Settings
   /** A link handed over from outside (another launch, the browser, a file). */
   link: { url: string; torrentFile?: string; headers?: Record<string, string> }
@@ -165,9 +209,10 @@ export interface Events {
   update: UpdateState
   /** Go to a page (the browser extension's Settings button). */
   show: { page: 'settings' | 'downloads' }
+  add: AddMessage
+  /** The networks pop-up has a new screen's room. */
+  pop: PopRoom
 }
-
-export type ApiMethod = keyof Api
 
 export const CALL_CHANNEL = 'mascot:call'
 export const EVENT_CHANNEL = 'mascot:event'

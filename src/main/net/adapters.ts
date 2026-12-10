@@ -14,8 +14,11 @@ export function classify(name: string, description = ''): AdapterKind {
   const text = `${name} ${description}`
   if (VIRTUAL.test(text) || /^(br-|docker|veth|virbr)/.test(name)) return 'virtual'
   if (/wi-?fi|wireless|wlan|802\.11|airport|^wl/i.test(text)) return 'wifi'
-  if (/iphone|ipad|android|r(emote )?ndis|tether|usb|^enx|^en\w*u\d|apple mobile/i.test(text))
-    return 'usb'
+  if (/iphone|ipad|android|r(emote )?ndis|tether|apple mobile|mobile usb/i.test(text)) return 'usb'
+  // A USB-to-Ethernet adapter is a cable, not a phone
+  if (/usb.*(ethernet|gigabit|gbe|\blan\b)|(ethernet|gigabit|gbe).*usb|ax88/i.test(text))
+    return 'ethernet'
+  if (/usb|^enx|^en\w*u\d/i.test(text)) return 'usb'
   if (/ethernet|^eth|^en[ops]|^en\d|lan\b|realtek|intel.*(i2|e10)/i.test(text)) return 'ethernet'
   return 'other'
 }

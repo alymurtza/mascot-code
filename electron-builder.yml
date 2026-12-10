@@ -1,6 +1,8 @@
 appId: com.mascot.downloader
 # Native modules come prebuilt (N-API); nothing to compile.
 npmRebuild: false
+# Stops a build without the update keys (it would refuse every later update).
+beforePack: scripts/check-update-keys.cjs
 productName: Mascot
 copyright: Copyright © 2026 Mascot Downloader
 directories:

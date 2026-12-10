@@ -7,8 +7,9 @@ Ethernet and a phone's connection together.
   fetches packets in parallel, several connections each.
 - **Backup links.** The same file on other servers is used at the same time.
 - **Backup networks.** A network kept in reserve takes over when your main ones drop.
-- **Queue and schedule.** How many run at once, download hours, speed limits for set hours,
-  and sleep or shut down when everything finishes.
+- **Network groups** with their own names, icons and colours, and a live speed chart split by group.
+- **Speed and schedule.** A total speed limit, a lower limit for set hours, download hours on the
+  days you choose, how many run at once, and sleep or shut down when everything finishes.
 - **Data limits** per network, and a history of the data each one used.
 - **Torrents and magnet links**, with the files you choose.
 - **Browser extension** for Chrome, Edge and Firefox.

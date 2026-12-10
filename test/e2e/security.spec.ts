@@ -1,9 +1,17 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { expect, test } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { EVENT_CHANNEL } from '../../src/shared/api'
@@ -157,11 +165,56 @@ test('cookies from the browser aren’t sent to a link typed over theirs', async
         }),
       [EVENT_CHANNEL, link] as const
     )
-    const box = run.page.getByRole('dialog').getByRole('textbox').first()
+    const box = (await run.addDialog()).getByRole('textbox').first()
     await expect.poll(() => seen['127.0.0.4']).toBe('session=secret')
     await box.fill(`http://127.0.0.9:${port}/b`)
     await expect.poll(() => '127.0.0.9' in seen).toBe(true)
     expect(seen['127.0.0.9']).toBeUndefined()
+  } finally {
+    await run.close()
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
+test('sign-in download, wrong checksum: Download again replaces it; once signed out, the browser', async () => {
+  let signedIn = true
+  const server = createServer((req, res) => {
+    if (!signedIn || req.headers.cookie !== 'session=secret') return void res.writeHead(403).end()
+    res.writeHead(200, { 'content-length': 5 }).end('hello')
+  })
+  await new Promise<void>((r) => server.listen(0, '0.0.0.0', r))
+  const run = await launch()
+  try {
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/signed.bin`
+    const checksum = { algorithm: 'sha256' as const, expected: '0'.repeat(64) }
+    const { id } = await run.call('add', { url, headers: { cookie: 'session=secret' }, checksum })
+    let [d] = await run.until((l) => l[0]?.checksum?.result === 'mismatch')
+    const path = d.path
+    // Still signed in: downloaded again under the same name, the old copy in the Recycle Bin.
+    await run.call('act', [id], 'restart')
+    ;[d] = await run.until((l) => l[0].status === 'done' && l[0].checksum?.result === 'mismatch')
+    expect(d.path).toBe(path)
+    expect(readdirSync(dirname(path)).filter((n) => n.startsWith('signed'))).toEqual(['signed.bin'])
+    // Signed out on the site: refused, it tries once more by itself before asking; then it says
+    // to use the browser, and the old copy stays.
+    signedIn = false
+    await run.call('act', [id], 'restart')
+    ;[d] = await run.until((l) => l[0].status === 'failed')
+    expect(d.signInEnded).toBeUndefined()
+    expect(d.retryAt).toBeDefined()
+    ;[d] = await run.until((l) => l[0].signInEnded === true, 20_000)
+    expect(d).toMatchObject({ status: 'failed', message: 'Your sign-in has ended' })
+    // Retry asks to download it from the browser instead.
+    await run.page.getByRole('button', { name: `Details for ${d.name}` }).click()
+    await run.page
+      .getByRole('complementary')
+      .getByRole('button', { name: 'Download from browser' })
+      .click()
+    await expect(
+      run.page.getByRole('dialog', { name: 'Download it from your browser' })
+    ).toBeVisible()
+    expect(existsSync(path)).toBe(true)
   } finally {
     await run.close()
     server.closeAllConnections()
@@ -178,9 +231,15 @@ test('sign-in details go once a download finishes; a small upload limit stays', 
   const run = await launch()
   try {
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/f`
-    const { id } = await run.call('add', { url, headers: { cookie: 'session=secret' } })
+    const page = 'https://files.example/downloads/report'
+    const { id } = await run.call('add', {
+      url,
+      headers: { cookie: 'session=secret', referer: page }
+    })
     const [d] = await run.until((l) => l[0]?.status === 'done')
     expect(d.headers).toBeUndefined()
+    // The page it came from is kept: signing in again starts there.
+    expect(d.page).toBe(page)
     await run.page.waitForTimeout(1500)
     await expect
       .poll(() => readFileSync(join(run.userData, 'downloads.json'), 'utf8'))
@@ -189,17 +248,36 @@ test('sign-in details go once a download finishes; a small upload limit stays', 
     // A checksum that's wrong, added afterwards: it says what to do instead.
     await run.call('setChecksum', id, '0'.repeat(64))
     await run.until((l) => l[0].checksum?.result === 'mismatch')
-    await run.page.getByRole('button', { name: `Expand ${d.name}` }).click()
-    await expect(run.page.getByText('start it from your browser')).toBeVisible()
-    await expect(run.page.getByRole('button', { name: 'Download again' })).toHaveCount(0)
-    await expect(run.call('act', [id], 'restart')).rejects.toThrow(/from your browser/)
-    expect((await run.list())[0].status).toBe('done')
+    await run.page.getByRole('button', { name: `Details for ${d.name}` }).click()
+    // Download again tries without the sign-in first; refused twice, Retry asks to download it
+    // from the browser (that has the sign-in), starting at the page it came from.
+    await run.page.getByRole('button', { name: 'Download again' }).click()
+    await run.until((l) => l[0].signInEnded === true, 20_000)
+    expect(existsSync(d.path)).toBe(true)
+    await run.page
+      .getByRole('complementary')
+      .getByRole('button', { name: 'Download from browser' })
+      .click()
+    const ask = run.page.getByRole('dialog', { name: 'Download it from your browser' })
+    await run.app.evaluate(({ shell }) => {
+      ;(globalThis as any).external = []
+      shell.openExternal = async (u: string) => void (globalThis as any).external.push(u)
+    })
+    await ask.getByRole('button', { name: 'Open in browser' }).click()
+    await expect.poll(() => run.app.evaluate(() => (globalThis as any).external)).toEqual([page])
+    await run.page
+      .getByRole('complementary')
+      .getByRole('button', { name: 'Download from browser' })
+      .click()
+    await ask.getByRole('button', { name: 'Cancel' }).click()
+    await expect(ask).toHaveCount(0)
 
     await run.call('updateSettings', { torrentUploadLimit: 4096 })
     await run.page
-      .getByRole('button', { name: /^Queue/ })
-      .first()
+      .getByRole('navigation', { name: 'Pages' })
+      .getByRole('button', { name: 'Settings' })
       .click()
+    await run.page.getByRole('tab', { name: 'Torrents' }).click()
     const box = run.page.getByLabel(/Torrent upload limit/)
     expect(Number(await box.inputValue())).toBeGreaterThan(0)
     await box.focus()

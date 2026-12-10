@@ -112,10 +112,73 @@ export const Icon = {
       <path d="M9 6l6 6-6 6" />
     </svg>
   ),
-  pause: (): JSX.Element => (
+  down: (): JSX.Element => (
+    <svg {...stroke(2.4)}>
+      <path d="M6 9l6 6 6-6" />
+    </svg>
+  ),
+  grip: (): JSX.Element => (
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-      <rect x="6" y="5" width="4" height="14" rx="1" />
-      <rect x="14" y="5" width="4" height="14" rx="1" />
+      {[8, 16].flatMap((x) =>
+        [6, 12, 18].map((y) => <circle key={`${x}-${y}`} cx={x} cy={y} r="1.6" />)
+      )}
+    </svg>
+  ),
+  side: (): JSX.Element => (
+    <svg {...stroke()}>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+      <path d="M9 4.5v15" />
+    </svg>
+  ),
+  pencil: (): JSX.Element => (
+    <svg {...stroke()}>
+      <path d="M4 20h4L19 9l-4-4L4 16z" />
+      <path d="M13.5 6.5l4 4" />
+    </svg>
+  ),
+  x: (): JSX.Element => (
+    <svg {...stroke()}>
+      <path d="M6 6l12 12M18 6L6 18" />
+    </svg>
+  ),
+  pause: (): JSX.Element => (
+    <svg {...stroke()}>
+      <path d="M9 6v12M15 6v12" />
+    </svg>
+  ),
+  more: (): JSX.Element => (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+      <circle cx="5" cy="12" r="1.6" />
+      <circle cx="12" cy="12" r="1.6" />
+      <circle cx="19" cy="12" r="1.6" />
+    </svg>
+  ),
+  trash: (): JSX.Element => (
+    <svg {...stroke()}>
+      <path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" />
+    </svg>
+  ),
+  retry: (): JSX.Element => (
+    <svg {...stroke()}>
+      <path d="M4 4v6h6M5.5 15a7 7 0 1 0 1.6-7.3L4 10" />
+    </svg>
+  ),
+  link: (): JSX.Element => (
+    <svg {...stroke()}>
+      <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" />
+      <path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" />
+    </svg>
+  ),
+  magnet: (): JSX.Element => (
+    <svg {...stroke()}>
+      <path d="M6 4v7a6 6 0 0 0 12 0V4h-4v7a2 2 0 0 1-4 0V4z" />
+      <path d="M6 8h4M14 8h4" />
+    </svg>
+  ),
+  search: (): JSX.Element => (
+    <svg {...stroke()}>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="M20 20l-4-4" />
     </svg>
   ),
   play: (): JSX.Element => (

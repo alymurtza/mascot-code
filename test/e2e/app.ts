@@ -1,4 +1,9 @@
-import { _electron as electron, type ElectronApplication, type Page } from '@playwright/test'
+import {
+  _electron as electron,
+  type ElectronApplication,
+  type Locator,
+  type Page
+} from '@playwright/test'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +20,10 @@ export interface Launched {
     ...args: Parameters<Api[K]>
   ): Promise<Awaited<ReturnType<Api[K]>>>
   list(): Promise<Download[]>
+  /** The Add download window (waits for it to open). */
+  addWindow(): Promise<Page>
+  /** Add download, in its own window. */
+  addDialog(): Promise<Locator>
   /** Waits until `check` passes for the download list. */
   until(check: (list: Download[]) => boolean, timeoutMs?: number): Promise<Download[]>
   close(): Promise<void>
@@ -56,6 +65,15 @@ export async function launch(
   // New downloads go to this run's own folder.
   await call('updateSettings', { folder: downloads })
   const list = (): Promise<Download[]> => call('initial').then((s) => s.downloads)
+  const addWindow = async (): Promise<Page> => {
+    const end = Date.now() + 15_000
+    for (;;) {
+      const win = app.windows().find((p) => p.url().endsWith('#add'))
+      if (win) return win
+      if (Date.now() > end) throw new Error('The Add download window didn’t open')
+      await new Promise((r) => setTimeout(r, 50))
+    }
+  }
   return {
     app,
     page,
@@ -63,6 +81,8 @@ export async function launch(
     downloads,
     call,
     list,
+    addWindow,
+    addDialog: async () => (await addWindow()).getByRole('dialog', { name: 'Add download' }),
     until: async (check, timeoutMs = 30_000) => {
       const end = Date.now() + timeoutMs
       for (;;) {

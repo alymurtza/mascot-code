@@ -1,6 +1,6 @@
 import type { Adapter, NetworkStatus, NetworkView, UsageDays } from '../shared/network'
 import type { DataPeriod, NetworkPrefs, Settings } from '../shared/settings'
-import { limitWindowActive, SLOW_MODE_RATE } from '../shared/settings'
+import { limitWindowActive } from '../shared/settings'
 import { AdapterWatcher } from './net/adapters'
 import { Limiter } from './engine/throttle'
 import type { SettingsStore } from './settings'
@@ -177,7 +177,7 @@ export class Networks {
   private applyLimits(now: number): void {
     const s = this.settings.get()
     const window = limitWindowActive(s.limitWindow, new Date(now)) ? s.limitWindow.rate : 0
-    const rates = [s.speedLimit, s.slowMode ? SLOW_MODE_RATE : 0, window].filter((r) => r > 0)
+    const rates = [s.speedLimit, window].filter((r) => r > 0)
     this.total.setRate(rates.length ? Math.min(...rates) : 0)
     for (const [id, limiter] of this.limiters) limiter.setRate(this.webRate(id))
   }

@@ -34,6 +34,7 @@ import type { TorrentSource } from '../shared/torrent'
 import type { Networks } from './networks'
 import type { SettingsStore } from './settings'
 import { JsonFile, writeJsonSync } from './store'
+import { drive } from './drive'
 
 const RETRY_MS = Number(process.env['MASCOT_TEST_RETRY_MS'] ?? 5 * 60_000)
 const MAX_RETRIES = 3
@@ -42,6 +43,9 @@ const MAX_RETRIES = 3
 interface Job {
   d: Download
   partPath: string
+  /** Downloading again: the finished file it replaces once the new one is complete.
+   * shortcut: not kept over a restart of Mascot (the new file then gets a name of its own). */
+  replaces?: boolean
   /** Bytes on disk per packet, while not running. */
   filled?: number[]
   transfer?: WebTransfer | TorrentTransfer
@@ -68,6 +72,8 @@ interface Job {
   order: number
   /** Failed and not yet looked at by the user. */
   unseen?: boolean
+  /** Refused by the site once already: refused again, it asks to sign in. */
+  refusedBefore?: boolean
 }
 
 interface Saved {
@@ -256,7 +262,13 @@ export class Engine {
   private save(): void {
     this.file.write(
       [...this.jobs.values()].map((j) => ({
-        d: j.sealed ? { ...j.d, headers: undefined } : j.d,
+        // Sign-in details are only kept on disk encrypted. Where the system can't encrypt (Linux
+        // without a keyring) they stay in memory: after a restart it starts from the browser.
+        d: {
+          ...j.d,
+          headers: undefined,
+          ...(signIn(j.d.headers) && !j.sealed ? { headersRemoved: true } : {})
+        },
         sealed: j.sealed,
         existed: j.existed,
         partPath: j.partPath,
@@ -269,14 +281,17 @@ export class Engine {
   }
 
   private forget(id: string): void {
+    // However it leaves the list, it stops sharing.
+    const job = this.jobs.get(id)
+    if (job?.seed) void this.holdSeed(job, undefined)
     this.jobs.delete(id)
     rmSync(detailsPath(id), { force: true })
   }
 
   private dropHeaders(job: Job): void {
     if (!job.d.headers) return
+    if (signIn(job.d.headers)) job.d.headersRemoved = true
     job.d.headers = undefined
-    job.d.headersRemoved = true
     job.sealed = undefined
   }
 
@@ -469,6 +484,7 @@ export class Engine {
       priority: when === 'now' ? true : undefined,
       createdAt: Date.now(),
       headers: request.headers && Object.keys(request.headers).length ? request.headers : undefined,
+      page: pageOf(request.headers?.['referer']),
       group: groupFrom(request.group)
     }
     const table = ranged ? new PacketTable(info.size!, d.packetSize!, resume?.filled) : undefined
@@ -634,6 +650,7 @@ export class Engine {
     clearTimeout(job.retryTimer)
     job.d.status = 'queued'
     job.d.message = undefined
+    job.d.signInEnded = undefined
     job.d.startAt = undefined
     this.changed()
     this.tick()
@@ -666,6 +683,7 @@ export class Engine {
     const job = this.job(id)
     job.d.startAt = undefined
     job.d.message = undefined
+    job.d.signInEnded = undefined
     this.prioritize(job)
     if (!job.running && job.d.status !== 'done') this.run(job)
     this.changed()
@@ -688,6 +706,7 @@ export class Engine {
     clearTimeout(job.retryTimer)
     job.d.startAt = undefined
     job.d.message = undefined
+    job.d.signInEnded = undefined
     this.prioritize(job)
     if (!job.running) {
       const others = [...this.jobs.values()].filter((j) => j.running && j !== job)
@@ -886,19 +905,21 @@ export class Engine {
   /** Starts over from nothing: a failed checksum, or the file changed on the server. */
   async restart(id: string): Promise<void> {
     const job = this.job(id)
-    if (job.d.headersRemoved)
-      throw new Error('This download needs a sign-in. Start it again from your browser.')
+    job.refusedBefore = undefined
     await this.stopSeeding(job)
     clearTimeout(job.retryTimer)
     await this.stopAs(job, 'paused')
     await rm(job.partPath, { force: true }).catch(() => {})
     await this.removeNote(job)
-    if (job.d.status === 'done') job.d.path = uniquePath(job.d.folder, job.d.name, this.taken)
+    // Replaced, not kept beside the new copy, but only once the new one is complete.
+    if (job.d.status === 'done') job.replaces = true
     job.filled = undefined
     job.d.received = 0
     job.d.retries = 0
     job.d.message = undefined
+    job.d.signInEnded = undefined
     job.d.finishedAt = undefined
+    job.d.startedAt = Date.now()
     job.d.etag = undefined
     job.d.lastModified = undefined
     if (job.d.checksum) job.d.checksum.result = undefined
@@ -927,6 +948,7 @@ export class Engine {
       if (job.d.status === 'paused') {
         job.d.status = 'queued'
         job.d.message = undefined
+        job.d.signInEnded = undefined
       }
       if (job.d.seeding === 'paused') job.d.seeding = 'waiting'
     }
@@ -1127,7 +1149,8 @@ export class Engine {
   seed(id: string): void {
     const job = this.job(id)
     const d = job.d
-    if (d.kind !== 'torrent') return
+    const s = this.settings.get()
+    if (d.kind !== 'torrent' || !s.torrentShare || !s.seedAfter) return
     if (d.status !== 'done') d.keepSeeding = true
     else if (d.seeding === 'paused') d.seeding = 'waiting'
     // Started by hand, the limits count from here: they may have been reached already.
@@ -1148,10 +1171,13 @@ export class Engine {
     job.d.seedMs = 0
     job.d.seedFrom = from
     job.d.seedNote = undefined
+    job.d.seedResume = undefined
   }
 
-  /** Stops sharing it; its files are closed once this resolves. */
-  private async stopSeeding(job: Job, note?: string): Promise<void> {
+  /** Stops sharing it; its files are closed once this resolves. `resume`: it stopped by itself
+   * and carries on when what stopped it changes (by hand, or leaving the list: it doesn't). */
+  private async stopSeeding(job: Job, note?: string, resume = false): Promise<void> {
+    job.d.seedResume = resume || undefined
     if (!job.d.seeding) return job.seedEnded
     job.d.seedNote = note
     await this.holdSeed(job, undefined)
@@ -1175,7 +1201,8 @@ export class Engine {
       d.folder,
       job.torrent!.files,
       d.received,
-      true
+      true,
+      d.name
     )
     const before = d.uploaded ?? 0
     job.seed = seed
@@ -1214,7 +1241,23 @@ export class Engine {
     let any = false
     for (const job of this.jobs.values()) {
       const d = job.d
-      if (!d.seeding || d.seeding === 'paused' || d.status !== 'done' || job.running) continue
+      if (d.kind !== 'torrent' || d.status !== 'done' || job.running) continue
+      // "Share with others" and "Seed when done": either off stops every seed, on carries them on.
+      const allowed = s.torrentShare && s.seedAfter
+      if (!d.seeding) {
+        if (d.seedResume && allowed && !this.seedLimit(job)) {
+          d.seeding = 'waiting'
+          d.seedResume = undefined
+          d.seedNote = undefined
+        }
+        continue
+      }
+      if (!allowed) {
+        // One paused by hand stays paused when it's allowed again.
+        void this.stopSeeding(job, undefined, d.seeding !== 'paused')
+        continue
+      }
+      if (d.seeding === 'paused') continue
       if (!hours) {
         void this.holdSeed(job, 'waiting')
         continue
@@ -1233,15 +1276,21 @@ export class Engine {
       else d.seeding = seed.seeding ? 'seeding' : 'checking'
       if (d.seeding !== 'seeding') continue
       d.seedMs = (d.seedMs ?? 0) + passed
-      if (s.seedRatio > 0 && d.uploaded - (d.seedFrom ?? 0) >= s.seedRatio * (d.size ?? 0))
-        void this.stopSeeding(job, `Finished seeding: reached ratio ${s.seedRatio}`)
-      else if (s.seedHours > 0 && d.seedMs >= s.seedHours * 3_600_000)
-        void this.stopSeeding(
-          job,
-          `Finished seeding: ${s.seedHours} hour${s.seedHours === 1 ? '' : 's'} passed`
-        )
+      const reached = this.seedLimit(job)
+      if (reached) void this.stopSeeding(job, reached, true)
     }
     return any
+  }
+
+  /** Why its seeding should stop under the current limits, if it should. */
+  private seedLimit(job: Job): string | undefined {
+    const d = job.d
+    const s = this.settings.get()
+    if (s.seedRatio > 0 && (d.uploaded ?? 0) - (d.seedFrom ?? 0) >= s.seedRatio * (d.size ?? 0))
+      return `Finished seeding: reached ratio ${s.seedRatio}`
+    if (s.seedHours > 0 && (d.seedMs ?? 0) >= s.seedHours * 3_600_000)
+      return `Finished seeding: ${s.seedHours} hour${s.seedHours === 1 ? '' : 's'} passed`
+    return undefined
   }
 
   /** Still fetching, so it can go back to wait. Not one that's finishing (being moved into
@@ -1386,7 +1435,8 @@ export class Engine {
     d.message = undefined
     this.finishedSinceBusy = true
     keepDetails(d.id, transfer.file)
-    if (d.keepSeeding ?? this.settings.get().seedAfter) this.beginSeeding(job, 0)
+    const s = this.settings.get()
+    if (s.torrentShare && s.seedAfter && (d.keepSeeding ?? true)) this.beginSeeding(job, 0)
     this.events.finished(d)
   }
 
@@ -1440,9 +1490,21 @@ export class Engine {
 
   private async finish(job: Job): Promise<void> {
     const d = job.d
+    job.refusedBefore = undefined
     let path = d.path
     if (existsSync(path)) path = uniquePath(dirname(path), basename(path), this.taken)
     await rename(job.partPath, path)
+    // Downloaded again: the new copy is in place, so the old one goes to the Recycle Bin and the
+    // new one takes its name. If it can't go (open in another app?), the new one keeps its own.
+    if (job.replaces && path !== d.path) {
+      await this.trash(d.path).catch(() => {})
+      if (!existsSync(d.path))
+        path = await rename(path, d.path).then(
+          () => d.path,
+          () => path
+        )
+    }
+    job.replaces = undefined
     await markFromWeb(path)
     await this.removeNote(job)
     d.path = path
@@ -1470,13 +1532,23 @@ export class Engine {
   private fail(job: Job, error: unknown): void {
     const d = job.d
     d.status = 'failed'
-    d.message = describe(error)
+    let refused = false
+    for (let e = error; e instanceof Error; e = e.cause)
+      if (e instanceof DownloadError && (e.status === 401 || e.status === 403)) refused = true
+    // A download that had a sign-in may not need it: it tries once more without asking, and
+    // only asks to sign in (from the page it came from) when that's refused too.
+    const needsSignIn = refused && (signIn(d.headers) || !!d.headersRemoved)
+    const again = needsSignIn && !job.refusedBefore
+    job.refusedBefore = needsSignIn || undefined
+    d.signInEnded = needsSignIn && !again ? true : undefined
+    d.message = d.signInEnded ? 'Your sign-in has ended' : describe(error)
     job.unseen = true
     const scope = error instanceof DownloadError ? error.scope : 'network'
     const retryable = !isDiskError(error) && scope !== 'fatal' && scope !== 'source'
     d.retryAt = undefined
-    if (retryable && (d.retries ?? 0) < MAX_RETRIES) {
-      d.retryAt = Date.now() + RETRY_MS
+    if (again || (retryable && (d.retries ?? 0) < MAX_RETRIES)) {
+      const wait = again ? Math.min(RETRY_MS, 5000) : RETRY_MS
+      d.retryAt = Date.now() + wait
       job.retryTimer = setTimeout(() => {
         d.retryAt = undefined
         if (d.status !== 'failed') return
@@ -1484,7 +1556,7 @@ export class Engine {
         d.status = 'queued'
         this.changed()
         this.tick()
-      }, RETRY_MS)
+      }, wait)
       job.retryTimer.unref()
     }
     this.events.failed(d)
@@ -1505,14 +1577,15 @@ export function hashFile(path: string, algorithm: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = createHash(algorithm)
     createReadStream(path)
-      .on('data', (chunk) => hash.update(chunk))
+      .on('data', (chunk) => {
+        hash.update(chunk)
+        drive.reads.add(chunk.length)
+      })
       .on('error', reject)
       .on('end', () => resolve(hash.digest('hex')))
   })
 }
 
-export const partPathOf = (path: string): string =>
-  join(dirname(path), basename(path) + PART_SUFFIX)
 export type { Source }
 
 /** A group as given by the window: an id and a name, both kept short. */
@@ -1520,4 +1593,20 @@ function groupFrom(group: AddRequest['group']): Download['group'] {
   if (!group || typeof group.id !== 'string' || typeof group.name !== 'string') return undefined
   const name = group.name.trim().slice(0, 200)
   return group.id && name ? { id: group.id.slice(0, 64), name } : undefined
+}
+
+/** Headers that sign in (not just the page it came from): without them the site may refuse. */
+function signIn(headers?: Record<string, string>): boolean {
+  return !!headers && ('cookie' in headers || 'authorization' in headers)
+}
+
+/** The page a browser download came from, without its query (which can hold a sign-in). */
+function pageOf(referer?: string): string | undefined {
+  if (!referer || !/^https?:/i.test(referer)) return undefined
+  try {
+    const u = new URL(referer)
+    return u.origin + u.pathname
+  } catch {
+    return undefined
+  }
 }

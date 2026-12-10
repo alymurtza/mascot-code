@@ -67,8 +67,8 @@ test('the browser extension hands a download over, with the page’s cookies; we
     })
   })
   expect(ok.status).toBe(200)
-  const dialog = run.page.getByRole('dialog', { name: 'Add download' })
-  await expect(dialog.getByLabel('Link or magnet')).toHaveValue(server.url('/members/file.zip'))
+  const dialog = await run.addDialog()
+  await expect(dialog.getByLabel('Links')).toHaveValue(server.url('/members/file.zip'))
   await expect(dialog.getByLabel('Save as')).toHaveValue('file.zip')
   await expect(dialog.getByText('488 KB')).toBeVisible()
   await dialog.getByRole('button', { name: 'Add download' }).click()
@@ -113,7 +113,75 @@ async function withExtension(browserEnv: Record<string, string> = {}): Promise<{
   return { ctx, xdg, profile, env }
 }
 
+test('the extension’s Settings button opens Mascot on the Browser extension tab', async () => {
+  // One app at a time on the extension's port.
+  await run?.close()
+  run = await launch({ env: { MASCOT_TEST_BRIDGE: '1' } })
+  const ext = 'chrome-extension://jdbajgaajkoafbdfgnldbfmloclfgnjg'
+  const show = (page: string): Promise<number> =>
+    fetch(`${bridge}/show`, {
+      method: 'POST',
+      headers: { origin: ext, 'content-type': 'application/json' },
+      body: JSON.stringify({ page })
+    })
+      .then((r) => r.status)
+      .catch(() => 0)
+  await expect.poll(() => show('settings')).toBe(200)
+  const { page } = run
+  await expect(page.getByRole('tab', { name: 'Browser extension' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  // Once picked from elsewhere, Settings opens as usual next time: on General.
+  await page.getByRole('tab', { name: 'Theme' }).click()
+  await page
+    .getByRole('navigation', { name: 'Pages' })
+    .getByRole('button', { name: 'Downloads' })
+    .click()
+  await page
+    .getByRole('navigation', { name: 'Pages' })
+    .getByRole('button', { name: 'Settings' })
+    .click()
+  await expect(page.getByRole('tab', { name: 'General' })).toHaveAttribute('aria-selected', 'true')
+})
+
 // Needs Playwright's Chromium (npx playwright install chromium).
+test('without the native host, the extension still hands a download over the bridge, but never its cookies (Chromium)', async () => {
+  test.setTimeout(90_000)
+  await run?.close()
+  server.files.set('/bridge-only/file.zip', { body: randomFile(200_000) })
+  // No native host registered: the extension can only find Mascot on the bridge's ports.
+  run = await launch({ env: { MASCOT_TEST_BRIDGE: '1' } })
+  const profile = mkdtempSync(join(tmpdir(), 'mascot-chromium-'))
+  const ext = join(__dirname, '../../extension/dist/chrome')
+  const ctx = await chromium.launchPersistentContext(profile, {
+    channel: 'chromium',
+    headless: true,
+    args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`]
+  })
+  try {
+    let [sw] = ctx.serviceWorkers()
+    if (!sw) sw = await ctx.waitForEvent('serviceworker')
+    const url = server.url('/bridge-only/file.zip')
+    const handed = await sw.evaluate(
+      // @ts-expect-error the service worker's own function
+      (u) => deliver({ url: u, cookies: 'session=secret', referrer: 'https://site.test/' }),
+      url
+    )
+    expect(handed).toBe(true)
+    const dialog = await run.addDialog()
+    await expect(dialog.getByLabel('Links')).toHaveValue(url)
+    await dialog.getByRole('button', { name: 'Add download' }).click()
+    await run.until((l) => l[0]?.status === 'done')
+    const hits = server.hits.filter((h) => h.path === '/bridge-only/file.zip')
+    expect(hits.length).toBeGreaterThan(0)
+    expect(hits.every((h) => !h.cookie && h.referer === 'https://site.test/')).toBe(true)
+  } finally {
+    await ctx.close()
+    rmSync(profile, { recursive: true, force: true })
+  }
+})
+
 test('the extension reaches Mascot through its native host; downloads wait while it’s closed and go over when it opens (Chromium)', async () => {
   test.setTimeout(90_000)
   // One app at a time on the extension's port.
@@ -133,6 +201,17 @@ test('the extension reaches Mascot through its native host; downloads wait while
       popup.goto('chrome-extension://jkjflpeecjefphglhhidnmmgklhkicja/popup.html')
     await openPopup()
     await expect(popup.getByText('Connected')).toBeVisible()
+    // Same version as the extension: no note. An older Mascot is asked to update.
+    await expect(popup.getByText(/Update Mascot to/)).toHaveCount(0)
+    await popup.evaluate(async () => {
+      // @ts-expect-error the popup's own globals
+      const s = await send({ type: 'state' })
+      // @ts-expect-error the popup's own globals
+      render({ ...s, app: { ...s.app, version: '0.8.0' } })
+    })
+    await expect(popup.getByText(/^Update Mascot to \d+\.\d+\.\d+ or newer\./)).toBeVisible()
+    await expect(popup.getByText(/This one is 0\.8\.0/)).toBeVisible()
+    await openPopup()
     await expect(popup.getByRole('button', { name: 'Wait for it' })).toHaveAttribute(
       'aria-pressed',
       'true'
@@ -157,9 +236,7 @@ test('the extension reaches Mascot through its native host; downloads wait while
     await openPopup()
     await expect(popup.getByText('Connected')).toBeVisible({ timeout: 20_000 })
     await expect.poll(waiting).toBe(0)
-    await expect(
-      run.page.getByRole('dialog', { name: 'Add download' }).getByLabel('Link or magnet')
-    ).toHaveValue(url)
+    await expect((await run.addDialog()).getByLabel('Links')).toHaveValue(url)
   } finally {
     await ctx.close()
     rmSync(xdg, { recursive: true, force: true })
@@ -185,9 +262,7 @@ test('a download a page starts by itself goes to Mascot, even a quick one while 
     await page.setContent(`<a id="go" href="${url}">get</a>`)
     // The page starts the download by itself (it may close as it does).
     await page.evaluate(() => document.getElementById('go')!.click()).catch(() => {})
-    await expect(
-      run.page.getByRole('dialog', { name: 'Add download' }).getByLabel('Link or magnet')
-    ).toHaveValue(url, {
+    await expect((await run.addDialog()).getByLabel('Links')).toHaveValue(url, {
       timeout: 20_000
     })
     // The browser let it go rather than keeping a copy.
@@ -216,7 +291,8 @@ test('every file goes to Mascot unless “Leave small files to the browser” is
     .getByRole('navigation', { name: 'Pages' })
     .getByRole('button', { name: 'Settings' })
     .click()
-  const card = page.locator('.card', { hasText: 'Browser extension' })
+  await page.getByRole('tab', { name: 'Browser extension' }).click()
+  const card = page.getByRole('tabpanel', { name: 'Browser extension' })
   await expect(card.getByLabel('Minimum size in MB')).toHaveCount(0)
   await card.getByRole('switch', { name: 'Leave small files to the browser' }).click()
   await expect.poll(minBytes).toBe(5 * 1024 * 1024)
@@ -244,9 +320,9 @@ test('right-click "Download with Mascot" on a magnet link opens it in Mascot (Ch
       magnet
     )
     expect(sent).toBe(true)
-    await expect(
-      run.page.getByRole('dialog', { name: 'Add download' }).getByLabel('Link or magnet')
-    ).toHaveValue(magnet, { timeout: 20_000 })
+    await expect((await run.addDialog()).getByLabel('Links')).toHaveValue(magnet, {
+      timeout: 20_000
+    })
     // Mascot closed: it waits, named from the magnet; sent twice, it waits once.
     await run.app.close()
     for (let i = 0; i < 2; i++)
@@ -301,18 +377,18 @@ test('several downloads from the browser while the window is open: they wait the
   // The same link again (clicked twice): it waits once.
   expect((await send('three.zip')).status).toBe(200)
   let page = run.page
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  const field = dialog.getByLabel('Link or magnet')
+  const dialog = await run.addDialog()
+  const field = dialog.getByLabel('Links')
   // The first opens; the others wait.
   await expect(field).toHaveValue(server.url('/many/one.zip'))
   await expect(dialog.getByRole('region', { name: 'Waiting downloads' })).toContainText(
-    '3 more downloads from your browser are waiting.'
+    '3 more downloads from your browser are waiting'
   )
   // Cancel: the next one opens.
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   await expect(field).toHaveValue(server.url('/many/two.zip'))
-  // A click outside hides the window; nothing is lost: all three wait in the panel.
-  await page.mouse.click(5, 300)
+  // Closing the window puts it aside; nothing is lost: all three wait in the panel.
+  await dialog.getByRole('button', { name: 'Close' }).click()
   await expect(dialog).toBeHidden()
   const panel = page.getByRole('region', { name: 'Waiting to be added' })
   await expect(panel).toContainText('3 waiting to be added')
@@ -325,7 +401,7 @@ test('several downloads from the browser while the window is open: they wait the
   // Open one from the panel; hide it again.
   await panel.getByRole('button', { name: 'Open three.zip' }).click()
   await expect(field).toHaveValue(server.url('/many/three.zip'))
-  await page.mouse.click(5, 300)
+  await dialog.getByRole('button', { name: 'Close' }).click()
   await expect(panel).toContainText('3 waiting to be added')
   // Remove one.
   await panel.getByRole('button', { name: 'Remove four.zip' }).click()
@@ -372,7 +448,8 @@ test('Settings knows whether the extension is added: from the browser’s own fo
       .getByRole('navigation', { name: 'Pages' })
       .getByRole('button', { name: 'Settings' })
       .click()
-    return run.page.locator('.card', { hasText: 'Browser extension' })
+    await run.page.getByRole('tab', { name: 'Browser extension' }).click()
+    return run.page.getByRole('tabpanel', { name: 'Browser extension' })
   }
   try {
     let card = await settingsCard()
@@ -396,18 +473,18 @@ test('Settings knows whether the extension is added: from the browser’s own fo
     run = await launch({ userData, env })
     await run.call('updateSettings', { extensionSeenAt: Date.now() - 2 * 3600_000 })
     card = await settingsCard()
-    await expect(card).toContainText('Added to your browser. Last connected 2 hours ago.')
+    await expect(card).toContainText('Added to your browser. Last connected 2 hours ago')
     await expect(card.getByRole('button', { name: 'Add to browser' })).toBeHidden()
     // Removed from the browser while Mascot is open: it notices.
     rmSync(store, { recursive: true, force: true })
-    await expect(card).toContainText('Not added to your browser.', { timeout: 15_000 })
+    await expect(card).toContainText('Not added to your browser', { timeout: 15_000 })
     await expect(card.getByRole('button', { name: 'Add to browser' })).toBeVisible()
     // Loaded by hand (listed in the preferences, no folder): added.
     writeFileSync(
       join(profile, 'Preferences'),
       JSON.stringify({ extensions: { settings: { jkjflpeecjefphglhhidnmmgklhkicja: {} } } })
     )
-    await expect(card).toContainText('Added to your browser.', { timeout: 15_000 })
+    await expect(card).toContainText('Added to your browser', { timeout: 15_000 })
   } finally {
     rmSync(browser, { recursive: true, force: true })
   }

@@ -81,8 +81,10 @@ async function deliver(download) {
   if (r) return r.ok === true
   const app = await bridgeFind()
   if (!app) return false
+  // Sign-in cookies go only through the native host, which the browser itself starts. Any program
+  // on this computer could answer on the bridge's ports and claim to be Mascot.
   try {
-    return (await bridge(app.port, '/download', download)).ok
+    return (await bridge(app.port, '/download', { ...download, cookies: undefined })).ok
   } catch {
     return false
   }

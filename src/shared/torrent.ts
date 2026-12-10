@@ -22,6 +22,7 @@ export type ToWorker =
   | { type: 'limit'; rate: number }
   /** How fast all torrents together may upload (bytes/s; 0 for no limit). */
   | { type: 'uploadLimit'; rate: number }
+  | { type: 'sharing'; on: boolean }
   /** Each network's own speed limit (bytes/s; networks without one are left out). */
   | { type: 'networkLimits'; rates: Record<string, number> }
   | { type: 'info'; req: number; source: TorrentSource; tmp: string }
@@ -33,6 +34,8 @@ export type ToWorker =
       folder: string
       files?: number[]
       seed?: boolean
+      /** What it's called on disk, when renamed after it finished. */
+      name?: string
     }
   | { type: 'stop'; id: string }
   /** Change which files are fetched (indexes; all when unset) while it runs. */
@@ -62,5 +65,12 @@ export type FromWorker =
   | { type: 'error'; id: string; message: string }
   /** A problem for the log. */
   | { type: 'problem'; message: string }
-  /** Bytes received and sent per network since the last report. */
-  | { type: 'usage'; bytes: Record<string, number>; sent: Record<string, number> }
+  /** Bytes received and sent per network, and written to and read from the drive, since the
+   * last report. */
+  | {
+      type: 'usage'
+      bytes: Record<string, number>
+      sent: Record<string, number>
+      written: number
+      read: number
+    }

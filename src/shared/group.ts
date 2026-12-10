@@ -50,13 +50,16 @@ export function groupNameFor(links: string[]): string {
   return `${links.length} downloads`
 }
 
-export type Section = 'attention' | 'running' | 'queued' | 'scheduled' | 'seeding' | 'done'
+export type Section =
+  'attention' | 'running' | 'paused' | 'queued' | 'scheduled' | 'seeding' | 'done'
 
 /** The section one download is shown in. */
 export function sectionOf(d: Download): Section {
   switch (d.status) {
     case 'failed':
       return 'attention'
+    case 'paused':
+      return 'paused'
     case 'queued':
       return 'queued'
     case 'scheduled':
@@ -66,15 +69,6 @@ export function sectionOf(d: Download): Section {
     default:
       return 'running'
   }
-}
-
-/** The section a group is shown in: Downloading while any of it is under way, else Needs
- * attention if any failed, else Queued, Scheduled, Seeding, and Finished once all are done. */
-export function groupSection(members: Download[]): Section {
-  const sections = new Set(members.map(sectionOf))
-  for (const s of ['running', 'attention', 'queued', 'scheduled', 'seeding'] as const)
-    if (sections.has(s)) return s
-  return 'done'
 }
 
 /** Downloads in groups, by group id, in the order they were added. */

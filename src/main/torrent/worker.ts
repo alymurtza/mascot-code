@@ -5,8 +5,9 @@
  */
 import { statSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import type { FromWorker, ToWorker, TorrentInfo, TorrentSource } from '../../shared/torrent'
+import { SpeedMeter } from '../engine/meter'
 import { Limiter } from '../engine/throttle'
 import { markFromWeb } from '../fromWeb'
 import { trackerAllowed, unsafeNames } from './paths'
@@ -31,6 +32,10 @@ type Torrent = any
 let client: Client | null = null
 /** How fast all torrents together may send pieces to others (rate 0: no limit). */
 const uploads = new Limiter()
+/** Bytes of blocks one peer may have waiting for the upload limit (16 blocks of 16 KB). */
+const MAX_QUEUED_PER_PEER = 256 * 1024
+/** Whether torrents send anything to others. */
+let sharingOn = true
 async function getClient(): Promise<Client> {
   if (client) return client
   const { default: WebTorrent } = await import('webtorrent')
@@ -48,6 +53,7 @@ async function getClient(): Promise<Client> {
     ...(testing && !process.env['MASCOT_TEST_TRACKERS'] ? { tracker: false } : {})
   })
   client.on('error', (error: Error) => send({ type: 'problem', message: error.message }))
+  await storeCounting()
   return client
 }
 
@@ -60,9 +66,35 @@ const unsafe = (torrent: Torrent): string | undefined =>
     torrent.files.map((f: any) => f.path)
   )
 
+/** Bytes torrents wrote to and read from the drive since the last report. */
+const disk = { written: 0, read: 0 }
+let countedStore: unknown
+/** WebTorrent's own file store, counting what goes to and comes from the drive. */
+async function storeCounting(): Promise<unknown> {
+  if (countedStore) return countedStore
+  const { default: FSChunkStore } = await import('fs-chunk-store')
+  countedStore = class extends (FSChunkStore as any) {
+    put(index: number, buf: Uint8Array, cb?: (err: Error | null) => void): void {
+      disk.written += buf.length
+      super.put(index, buf, cb)
+    }
+    get(index: number, opts: any, cb?: (err: Error | null, buf?: Uint8Array) => void): void {
+      if (typeof opts === 'function') [cb, opts] = [opts, null]
+      super.get(index, opts, (err: Error | null, buf?: Uint8Array) => {
+        if (buf) disk.read += buf.length
+        cb?.(err, buf)
+      })
+    }
+  }
+  return countedStore
+}
+
 /** Adds a torrent without the links in it that Mascot doesn't follow (before any is used). */
-function add(c: Client, source: TorrentSource, options: object): Torrent {
-  const torrent = c.add(sourceOf(source), options)
+function add(c: Client, source: TorrentSource | object, options: object): Torrent {
+  const torrent = c.add('magnet' in source || 'file' in source ? sourceOf(source) : source, {
+    store: countedStore,
+    ...options
+  })
   torrent.once('infoHash', () => {
     delete torrent.xs
     if (!testing) torrent.announce = (torrent.announce ?? []).filter(trackerAllowed)
@@ -72,14 +104,69 @@ function add(c: Client, source: TorrentSource, options: object): Torrent {
 
 /** The upload limit holds back only the pieces sent to others. WebTorrent's own limit holds back
  * everything sent, the requests for what's downloaded too, so a low one slowed downloads. */
-function limitUploads(wire: any): void {
+function limitUploads(torrent: any, wire: any): void {
+  // WebTorrent's own upload count includes those requests too: only pieces count here.
+  wire.on('upload', (bytes: number) => {
+    const shared = sharedBy(torrent)
+    shared.total += bytes
+    shared.meter.add(bytes)
+  })
+  // Sharing off: no one is let in to ask (WebTorrent unchokes peers every few seconds).
+  const unchoke = wire.unchoke.bind(wire)
+  wire.unchoke = (): void => {
+    if (sharingOn) unchoke()
+  }
   const piece = wire.piece.bind(wire)
+  // Not sent: peers that know "reject" are told, or they'd wait for it and ask for no more.
+  const refuse = (index: number, offset: number, data: Uint8Array): void => {
+    if (wire.hasFast && !wire.destroyed) wire.reject(index, offset, data.length)
+  }
+  // Blocks waiting for the upload limit: they're in memory, so each peer may only have a few.
+  let queued = 0
+  const send = (index: number, offset: number, data: Uint8Array): void => {
+    if (wire.destroyed) return
+    // Sharing was switched off, or the peer was choked, while it waited.
+    if (sharingOn && !wire.amChoking) piece(index, offset, data)
+    else refuse(index, offset, data)
+  }
   wire.piece = (index: number, offset: number, data: Uint8Array): void => {
-    if (!(uploads.rate > 0)) return piece(index, offset, data)
+    if (!sharingOn || !(uploads.rate > 0)) return send(index, offset, data)
+    if (queued + data.length > MAX_QUEUED_PER_PEER) return refuse(index, offset, data)
+    queued += data.length
     void uploads.take(data.length).then(() => {
-      if (!wire.destroyed) piece(index, offset, data)
+      queued -= data.length
+      send(index, offset, data)
     })
   }
+}
+
+/** What a torrent has sent others of its files. */
+const sharing = new WeakMap<object, { total: number; meter: SpeedMeter }>()
+function sharedBy(torrent: object): { total: number; meter: SpeedMeter } {
+  let shared = sharing.get(torrent)
+  if (!shared) sharing.set(torrent, (shared = { total: 0, meter: new SpeedMeter() }))
+  return shared
+}
+
+/** A finished torrent renamed since: its details with the new name, so its files are found
+ * where they are now. The name isn't part of what identifies it, so others still match it. */
+async function renamed(
+  source: TorrentSource,
+  name: string | undefined
+): Promise<TorrentSource | object> {
+  if (!name || !('file' in source)) return source
+  // @ts-expect-error it has no types
+  const { default: parseTorrent } = await import('parse-torrent')
+  const parsed: any = await parseTorrent(Buffer.from(source.file, 'base64'))
+  const was: string = parsed.name
+  if (!was || was === name) return source
+  parsed.name = name
+  for (const file of parsed.files) {
+    // One file: it is the name. More: they're in a folder of that name.
+    if (file.path === was) file.path = file.name = name
+    else if (file.path.startsWith(was + sep)) file.path = name + file.path.slice(was.length)
+  }
+  return parsed
 }
 
 /** Destroys a torrent, waiting (a little) until its files are closed. */
@@ -149,8 +236,8 @@ function report(id: string, { torrent, files }: Running): void {
       received: p.received,
       size: p.size,
       speed: torrent.downloadSpeed,
-      uploadSpeed: torrent.uploadSpeed,
-      uploaded: torrent.uploaded,
+      uploadSpeed: sharedBy(torrent).meter.rate(),
+      uploaded: sharedBy(torrent).total,
       peers: torrent.numPeers,
       pieces: ready ? piecesOf(torrent) : { total: 0, done: 0, active: 0 },
       files: ready ? torrent.files.map((f: any) => Math.min(f.length, f.downloaded)) : undefined
@@ -191,7 +278,7 @@ const FILES_CHANGED = 'Its files are missing or have changed'
 const starts = new Map<string, symbol>()
 
 async function start(m: Extract<ToWorker, { type: 'start' }>): Promise<void> {
-  const { id, source, folder, files, seed = false } = m
+  const { id, source, folder, files, seed = false, name } = m
   const turn = Symbol(id)
   starts.set(id, turn)
   const c = await getClient()
@@ -203,13 +290,16 @@ async function start(m: Extract<ToWorker, { type: 'start' }>): Promise<void> {
     await close(existing)
     if (starts.get(id) !== turn) return
   }
-  const torrent = add(c, source, { path: folder, deselect: seed || !!files })
+  const torrent = add(c, seed ? await renamed(source, name) : source, {
+    path: folder,
+    deselect: seed || !!files
+  })
   const file = (): string | undefined =>
     'magnet' in source ? Buffer.from(torrent.torrentFile).toString('base64') : undefined
   const mine = (): boolean => running.get(id)?.torrent === torrent
   let asTheyWere: string | null = null
   torrent.on('error', (error: Error) => mine() && void fail(id, error.message))
-  torrent.on('wire', limitUploads)
+  torrent.on('wire', (wire: any) => limitUploads(torrent, wire))
   // Before anything is read or written.
   torrent.on('metadata', () => {
     const problem = unsafe(torrent)
@@ -328,7 +418,10 @@ async function info(req: number, source: TorrentSource, tmp: string): Promise<vo
 
 function flushUsage(): void {
   const { bytes, sent } = takeUsage()
-  if (Object.keys(bytes).length || Object.keys(sent).length) send({ type: 'usage', bytes, sent })
+  const { written, read } = disk
+  disk.written = disk.read = 0
+  if (Object.keys(bytes).length || Object.keys(sent).length || written || read)
+    send({ type: 'usage', bytes, sent, written, read })
 }
 setInterval(flushUsage, 1000)
 
@@ -339,7 +432,15 @@ port.on('message', (event: { data: ToWorker }) => {
   else if (m.type === 'limit')
     void getClient().then((c) => c.throttleDownload(m.rate > 0 ? m.rate : -1))
   else if (m.type === 'uploadLimit') uploads.setRate(m.rate)
-  else if (m.type === 'info')
+  else if (m.type === 'sharing') {
+    sharingOn = m.on
+    for (const torrent of client?.torrents ?? []) {
+      if (!sharingOn) for (const wire of torrent.wires ?? []) wire.choke()
+      // Let back in everyone who still asks. WebTorrent lets a peer in only when it first asks,
+      // and its regular choice skips peers it wrongly takes for having everything.
+      else for (const wire of torrent.wires ?? []) if (wire.peerInterested) wire.unchoke()
+    }
+  } else if (m.type === 'info')
     void info(m.req, m.source, m.tmp).catch((e) =>
       send({ type: 'info', req: m.req, error: String(e?.message ?? e) })
     )

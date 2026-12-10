@@ -39,8 +39,10 @@ export const PALETTE_KEYS: readonly Palette[] = [
 export const isSpecial = (p: Palette): p is Special => p in SPECIAL
 export const isDarkPalette = (p: Palette): boolean =>
   isSpecial(p) ? SPECIAL[p] === 'dark' : p.endsWith('-dark')
+import type { GroupPrefs } from './groups'
+
 export type DataPeriod = 'day' | 'week' | 'month'
-export type AfterAll = 'notify' | 'sleep' | 'shutdown' | 'nothing'
+export type AfterAll = 'sleep' | 'shutdown' | 'nothing'
 
 export interface NetworkPrefs {
   /** Shown instead of the system's name. */
@@ -48,6 +50,8 @@ export interface NetworkPrefs {
   /** A colour for this network (hex), instead of the theme's. */
   color?: string
   icon?: string
+  /** The group it's in (`groups.ts`); unset: the group for its type. */
+  group?: string
   /** Off: downloads don't use it. */
   off?: boolean
   role?: 'always' | 'backup'
@@ -85,15 +89,14 @@ export interface WeeklyHours {
   days: boolean[]
   from: string
   to: string
-  /** Stop applying after this day (YYYY-MM-DD). */
-  until?: string
 }
 
 export interface LimitWindow {
   enabled: boolean
   from: string
   to: string
-  days: 'weekdays' | 'everyday'
+  /** Sunday first. */
+  days: boolean[]
   /** Bytes/s. */
   rate: number
 }
@@ -108,21 +111,26 @@ export interface Settings {
   /** Check for new versions and download them by itself. */
   autoUpdate: boolean
   speedUnit: 'bytes' | 'bits'
+  /** With speeds in Mbps, sizes in megabits too (Mb, Gb). */
+  sizeInBits: boolean
   folder: string
   runAtOnce: number
   /** Everything in the queue runs at once (runAtOnce is kept for when it's turned off). */
   runAtOnceUnlimited: boolean
   afterAll: AfterAll
+  /** A notification when each download finishes. */
+  notifyFinished: boolean
   /** Bytes/s for everything together; 0 for none. */
   speedLimit: number
   /** Bytes/s all torrents together may upload; 0 for no limit. */
   torrentUploadLimit: number
+  /** Torrents upload at all (downloading or seeding); off: nothing is sent to others. */
+  torrentShare: boolean
   /** Keep sharing torrents that finish, until they've sent this many times their size or been
    * shared for this many hours (0: no such limit). */
   seedAfter: boolean
   seedRatio: number
   seedHours: number
-  slowMode: boolean
   hours: WeeklyHours
   limitWindow: LimitWindow
   rules: Rule[]
@@ -131,6 +139,8 @@ export interface Settings {
   trayIcon: 'speed' | 'icon'
   taskbarBadge: boolean
   trayNoticeShown: boolean
+  /** Updated from 0.7: the Downloads page says what changed until "Got it". */
+  newLookNote: boolean
   /** Files smaller than this stay with the browser. */
   browserMinBytes: number
   /** Files smaller than browserMinBytes stay with the browser; off: every file comes here. */
@@ -139,15 +149,14 @@ export interface Settings {
   extensionOffered: boolean
   /** When the browser extension last made contact (0: never), kept across restarts. */
   extensionSeenAt: number
+  /** Changes to the built-in network groups, and the groups the user added. Missing in 0.7. */
+  groups?: Record<string, GroupPrefs>
   networks: Record<string, NetworkPrefs>
   devices: Record<string, KnownDevice>
 }
 
 /** The theme in use: the chosen one, or Cream dark until one is chosen. */
 export const paletteFor = (chosen: Palette | undefined): Palette => chosen ?? 'cream-dark'
-
-/** Slow mode caps everything at this. */
-export const SLOW_MODE_RATE = 512 * 1024
 
 export const defaultHours = (): WeeklyHours => ({
   enabled: false,
@@ -160,7 +169,7 @@ export const defaultLimitWindow = (): LimitWindow => ({
   enabled: false,
   from: '09:00',
   to: '18:00',
-  days: 'weekdays',
+  days: [false, true, true, true, true, true, false],
   rate: 2 * 1024 * 1024
 })
 
@@ -190,21 +199,12 @@ export function inWindow(
 
 export function hoursAllow(hours: WeeklyHours, date = new Date()): boolean {
   if (!hours.enabled) return true
-  if (hours.until) {
-    const until = new Date(hours.until + 'T23:59:59')
-    if (date > until) return true
-  }
   return inWindow(date, hours.from, hours.to, (d) => hours.days[d] === true)
 }
 
 export function limitWindowActive(window: LimitWindow, date = new Date()): boolean {
   if (!window.enabled) return false
-  return inWindow(
-    date,
-    window.from,
-    window.to,
-    (d) => window.days === 'everyday' || (d >= 1 && d <= 5)
-  )
+  return inWindow(date, window.from, window.to, (d) => window.days[d] === true)
 }
 
 /** A guard against nonsense values only: "Run at once" has no real limit. */

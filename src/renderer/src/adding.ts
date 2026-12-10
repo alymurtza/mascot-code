@@ -4,11 +4,11 @@
  * ones that fail to try again.
  */
 import type { AddRequest, DownloadGroup, DuplicateMatch, LinkInfo } from '@shared/download'
-import { matchRule, renameWith, typeOf } from '@shared/rules'
+import { matchRule, renameWith } from '@shared/rules'
 import type { TorrentSource } from '@shared/torrent'
 import { api } from './bridge'
 import { askDuplicate, showDownload, type DuplicateChoice } from './components/DuplicateDialog'
-import { get, set, toast } from './store'
+import { closeAdding, get, inAddWindow, set, tellMain, toast } from './store'
 
 /** What became of one link: added, joined to another download, skipped, or shown; null when
  * the question was closed without an answer. */
@@ -114,16 +114,10 @@ async function torrentRequest(link: string): Promise<AddRequest> {
   return { url: link, torrent: { source, info } }
 }
 
-export function joinPath(folder: string, name: string): string {
-  const sep = folder.includes('\\') && !folder.includes('/') ? '\\' : '/'
-  return folder.replace(/[\\/]+$/, '') + sep + name
-}
-
 /** How the links in one go are added. */
 export interface AddOptions {
-  /** A folder chosen in the window; otherwise rules, then type folders, then the usual one. */
+  /** A folder chosen in the window; otherwise rules, then the usual one. */
   folder: string | null
-  sortByType: boolean
   when: AddRequest['when']
   perNetwork: 'auto' | number
   group?: DownloadGroup
@@ -186,10 +180,19 @@ const patchJob = (patch: Partial<AddJob>): void =>
   set((s) => (s.addJob ? { addJob: { ...s.addJob, ...patch } } : {}))
 
 /** Adds these links in the background (after any already being added). */
-export function addInBackground(
-  links: (string | { link: string; headers?: Record<string, string> })[],
-  options: AddOptions
-): void {
+/** Adds links in the background and closes Add download; `all`: the waiting links went too.
+ * It runs in the main window, where the panel showing how it goes lives. */
+export function inBackground(links: AddLinks, options: AddOptions, all = false): void {
+  if (inAddWindow) return tellMain({ do: 'background', links, options, all })
+  addInBackground(links, options)
+  // Torrent files can't go in the background: they keep their turn.
+  if (all) set((s) => ({ offers: s.offers.filter((o) => o.torrentFile) }))
+  closeAdding()
+}
+
+export type AddLinks = (string | { link: string; headers?: Record<string, string> })[]
+
+export function addInBackground(links: AddLinks, options: AddOptions): void {
   const items = links.map((l) => ({
     key: nextKey++,
     link: typeof l === 'string' ? l : l.link,
@@ -327,11 +330,7 @@ async function addItem(
     } else {
       const info = it.info!
       const r = matchRule(settings.rules, info.name, it.link)
-      const type = typeOf(info.name)
-      const folder =
-        o.folder ??
-        r?.folder ??
-        (o.sortByType && type ? joinPath(settings.folder, type) : settings.folder)
+      const folder = o.folder ?? r?.folder ?? settings.folder
       outcome = await addOne(
         {
           url: it.link,

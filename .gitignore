@@ -7,4 +7,3 @@ playwright-report/
 .eslintcache
 .local-libs/
 *.log
-*.tsbuildinfo

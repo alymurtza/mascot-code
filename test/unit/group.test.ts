@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { Download } from '../../src/shared/download'
-import { commonName, groupNameFor, groupSection, groupsOf } from '../../src/shared/group'
+import { commonName, groupNameFor, groupsOf } from '../../src/shared/group'
 
 test('a group is named after what its files start with, else their site, else a count', () => {
   assert.equal(
@@ -23,14 +23,6 @@ const dl = (id: string, status: Download['status'], group?: string): Download =>
     createdAt: Number(id),
     group: group ? { id: group, name: group } : undefined
   }) as Download
-
-test('a group shows in Downloading while any of it runs, then attention, queue, schedule, done', () => {
-  assert.equal(groupSection([dl('1', 'done'), dl('2', 'running'), dl('3', 'failed')]), 'running')
-  assert.equal(groupSection([dl('1', 'done'), dl('2', 'paused')]), 'running')
-  assert.equal(groupSection([dl('1', 'done'), dl('2', 'failed'), dl('3', 'queued')]), 'attention')
-  assert.equal(groupSection([dl('1', 'queued'), dl('2', 'scheduled')]), 'queued')
-  assert.equal(groupSection([dl('1', 'done'), dl('2', 'done')]), 'done')
-})
 
 test('groups keep their downloads in the order they were added', () => {
   const groups = groupsOf([

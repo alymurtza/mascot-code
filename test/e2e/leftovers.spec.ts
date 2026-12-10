@@ -160,11 +160,13 @@ test('in the window: the name can be changed when adding, and leftovers are offe
   run = await launch({ userData })
   const { page } = run
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByLabel('Link or magnet').fill(server.url('/game.iso'))
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(server.url('/game.iso'))
   await expect(dialog.getByLabel('Save as')).toHaveValue('game.iso')
   await dialog.getByRole('button', { name: 'Add download' }).click()
-  const question = page.getByRole('dialog', { name: 'Part of this is already here' })
+  const question = (await run.addWindow()).getByRole('dialog', {
+    name: 'Part of this is already here'
+  })
   await expect(question).toBeVisible()
   await expect(question).toContainText('game.iso is partly downloaded')
   await question.getByRole('button', { name: 'Continue' }).click()
@@ -174,7 +176,7 @@ test('in the window: the name can be changed when adding, and leftovers are offe
 
   // A name of your own when adding.
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  await dialog.getByLabel('Link or magnet').fill(server.url('/report.pdf'))
+  await dialog.getByLabel('Links').fill(server.url('/report.pdf'))
   await expect(dialog.getByLabel('Save as')).toHaveValue('report.pdf')
   await dialog.getByLabel('Save as').fill('Annual report 2026.pdf')
   await dialog.getByRole('button', { name: 'Add download' }).click()

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { randomFile, sha256, startServer, type TestServer } from '../support/server'
 import { launch, type Launched } from './app'
 
@@ -240,6 +240,15 @@ test('a checksum added during the download, or after it finished, is checked', a
   await run.call('setChecksum', d.id, 'a'.repeat(40))
   ;[done] = await run.until((l) => l[0].checksum?.result === 'mismatch')
   expect(done.checksum!.algorithm).toBe('sha1')
+  // Download again replaces it: the old one goes to the Recycle Bin, the new one takes its name.
+  const path = done.path
+  await run.call('act', [d.id], 'restart')
+  ;[done] = await run.until((l) => l[0].status === 'done' && l[0].checksum?.result === 'mismatch')
+  expect(done.path).toBe(path)
+  expect(readdirSync(dirname(path)).filter((n) => n.startsWith('late'))).toEqual(['late.bin'])
+  expect(readdirSync(join(run.userData, 'test-trash')).some((n) => n.endsWith('late.bin'))).toBe(
+    true
+  )
   await run.call('setChecksum', d.id, sha256(body))
   await run.until((l) => l[0].checksum?.result === 'match')
   await run.call('setChecksum', d.id, '')

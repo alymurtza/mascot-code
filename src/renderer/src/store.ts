@@ -1,19 +1,25 @@
 import type { AddJob } from './adding'
 import { create } from 'zustand'
-import type { Events, InitialState } from '@shared/api'
+import type { AddMessage, Events, InitialState } from '@shared/api'
+import { api } from './bridge'
 import type { Download } from '@shared/download'
 import type { NetworkView } from '@shared/network'
 import type { Settings } from '@shared/settings'
 
-export type Page = 'downloads' | 'networks' | 'queue' | 'settings'
+export type Page = 'downloads' | 'networks' | 'speed' | 'queue' | 'settings'
 
 /** One second of speed per network, for the graph. */
 export interface Sample {
   at: number
   speeds: Record<string, number>
+  /** Bytes/s all torrents were sending. */
+  up: number
+  /** Bytes/s written to and read from the drive. */
+  writes: number
+  reads: number
 }
 
-export const HISTORY_SECONDS = 60
+export const HISTORY_SECONDS = 120
 
 interface State {
   ready: boolean
@@ -24,14 +30,20 @@ interface State {
   testMode: boolean
   history: Sample[]
   page: Page
-  /** Downloads shown expanded; every download starts collapsed. */
+  /** A Settings tab to open, asked for from outside (the browser extension's Settings button). */
+  settingsTab: 'browser' | null
+  /** Download groups shown expanded; every group starts collapsed. */
   expanded: Set<string>
+  /** The download whose details pane is open. */
+  detail: string | null
   /** Selected downloads (Select, or Ctrl/⌘-click). */
   selected: Set<string>
   /** Select is on: rows show a box and a click selects. */
   selecting: boolean
   /** Downloads waiting for "Delete?" to be answered. */
   deleting: string[] | null
+  /** A download whose sign-in has to come from the browser again (asks to open it there). */
+  signingIn: string | null
   /** Downloads being put in a group. */
   grouping: string[] | null
   /** Many links being added in the background. */
@@ -61,10 +73,13 @@ export const useApp = create<State>(() => ({
   testMode: false,
   history: [],
   page: 'downloads',
+  settingsTab: null,
   expanded: new Set(),
+  detail: null,
   selected: new Set(),
   selecting: false,
   deleting: null,
+  signingIn: null,
   grouping: null,
   retrying: new Map(),
   addJob: null,
@@ -80,6 +95,13 @@ export const useApp = create<State>(() => ({
 export const set = useApp.setState
 export const get = useApp.getState
 
+/** This is the Add download window; the main window keeps the links and does the rest. */
+export const inAddWindow = location.hash === '#add'
+/** From the Add download window to the main window. */
+type ToMain<T = Extract<AddMessage, { to: 'main' }>> = T extends unknown ? Omit<T, 'to'> : never
+export const tellMain = (message: ToMain): void =>
+  void api.addRelay({ to: 'main', ...message } as AddMessage).catch(() => {})
+
 export function loadInitial(s: InitialState): void {
   set({
     ready: true,
@@ -93,16 +115,29 @@ export function loadInitial(s: InitialState): void {
   })
 }
 
-/** A new second of network speeds for the graph. */
+let drive = { writes: 0, reads: 0 }
+export const setDrive = (rates: typeof drive): void => void (drive = rates)
+
+/** New network speeds; once a second they're also a new point on the graph. */
 export function pushSample(networks: NetworkView[]): void {
+  const last = get().history.at(-1)
+  if (last && Date.now() - last.at < 900) return set({ networks })
   const speeds: Record<string, number> = {}
   for (const n of networks) if (n.speed > 0) speeds[n.id] = n.speed
-  const history = [...get().history, { at: Date.now(), speeds }].slice(-HISTORY_SECONDS)
-  set({ networks, history })
+  const up = get().downloads.reduce((sum, d) => sum + (d.uploadSpeed ?? 0), 0)
+  const sample = { at: Date.now(), speeds, up, ...drive }
+  set({ networks, history: [...get().history, sample].slice(-HISTORY_SECONDS) })
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined
+/** A message at the bottom. From the Add download window it shows in the main window, since
+ * the Add download window closes once it's done. */
 export function toast(message: string): void {
+  if (inAddWindow) return tellMain({ do: 'toast', text: message })
+  showToast(message)
+}
+
+function showToast(message: string): void {
   set({ toast: message })
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => set({ toast: null }), 3800)
@@ -117,7 +152,7 @@ export function toggle(set: Set<string>, id: string): Set<string> {
 
 /** Shows an error from a call as a toast. */
 export const report = (error: unknown): void =>
-  toast(
+  showToast(
     (error instanceof Error ? error.message : String(error)).replace(
       /^Error invoking remote method '[^']+': (Error: )?/,
       ''
@@ -161,11 +196,13 @@ export function openAdding(): void {
 
 /** Closes Add download after adding or cancelling; the next link waiting, if any, opens. */
 export function closeAdding(): void {
+  if (inAddWindow) return tellMain({ do: 'close' })
   set((s) => ({ adding: s.offers[0] ?? null, offers: s.offers.slice(1) }))
 }
 
 /** Hides Add download without losing its link: it waits in the corner panel, first in line. */
 export function hideAdding(): void {
+  if (inAddWindow) return tellMain({ do: 'hide' })
   set((s) => ({
     adding: null,
     offers: s.adding && hasLink(s.adding) ? [s.adding, ...s.offers] : s.offers
@@ -211,7 +248,7 @@ function restoreWaiting(): Offer[] {
 }
 useApp.subscribe((s, before) => {
   if (s.offers === before.offers && s.adding === before.adding) return
-  if (!s.ready) return
+  if (!s.ready || inAddWindow) return
   const list = [...(s.adding && hasLink(s.adding) ? [s.adding] : []), ...s.offers]
   try {
     localStorage.setItem(SAVED, JSON.stringify(list.map(({ seq: _seq, ...o }) => o)))

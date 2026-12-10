@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,46 +20,70 @@ test.afterEach(async () => {
 const nav = (page: Page, name: string): Promise<void> =>
   page.getByRole('navigation', { name: 'Pages' }).getByRole('button', { name }).click()
 
+/** Settings, at one of its tabs. */
+async function settingsTab(page: Page, name: string): Promise<void> {
+  await nav(page, 'Settings')
+  await page.getByRole('tablist', { name: 'Settings' }).getByRole('tab', { name }).click()
+}
+
+/** A network's row on the Networks page. */
+const netRow = (page: Page, name: string): Locator =>
+  page.locator('.nrow').and(page.getByRole('button', { name, exact: true }))
+
+/** Network groups start closed: opens them all. */
+async function openGroups(page: Page): Promise<void> {
+  const show = page.getByRole('button', { name: /^Show .+ networks$/ })
+  while (await show.count()) await show.first().click()
+}
+
+/** A row dragged onto another row or a section, as the mouse would. */
+async function drag(page: Page, from: Locator, to: Locator): Promise<void> {
+  const dataTransfer = await page.evaluateHandle(() => new DataTransfer())
+  await from.dispatchEvent('dragstart', { dataTransfer })
+  await to.dispatchEvent('dragover', { dataTransfer })
+  await to.dispatchEvent('drop', { dataTransfer })
+}
+
+const details = (page: Page, name: string): Locator =>
+  page.getByRole('complementary', { name: `Details for ${name}` })
+
 async function addThroughDialog(
   page: Page,
   url: string,
   options: { checksum?: string; queue?: boolean } = {}
 ): Promise<void> {
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByLabel('Link or magnet').fill(url)
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(url)
   if (options.checksum) await dialog.getByLabel(/Checksum/).fill(options.checksum)
   if (options.queue) await dialog.getByRole('button', { name: /Add to queue/ }).click()
   await dialog.getByRole('button', { name: 'Add download' }).click()
   await expect(dialog).toBeHidden()
 }
 
-test('adding a download through the window: it finishes, checksum checked, rows start collapsed', async () => {
+test('adding a download through the window: it finishes, checksum checked, details open beside the list', async () => {
   const body = randomFile(3 * 1024 * 1024)
   server.files.set('/ui/one.iso', { body })
   run = await launch()
   const { page } = run
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByLabel('Link or magnet').fill(server.url('/ui/one.iso'))
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(server.url('/ui/one.iso'))
   await expect(dialog.getByLabel('Save as')).toHaveValue('one.iso')
   await expect(dialog.getByText('3.0 MB')).toBeVisible()
   await dialog.getByLabel(/Checksum/).fill('abc')
-  await expect(dialog.getByText('That doesn’t look like')).toBeVisible()
+  await expect(dialog.getByText('Not an MD5, SHA-1 or SHA-256 checksum')).toBeVisible()
   await dialog.getByLabel(/Checksum/).fill(sha256(body))
-  await expect(dialog.getByText('Detected SHA-256.')).toBeVisible()
+  await expect(dialog.getByText('SHA-256', { exact: true })).toBeVisible()
   await dialog.getByRole('button', { name: 'Add download' }).click()
   const finished = page.getByRole('region', { name: 'Finished' })
   await expect(finished.getByText('one.iso')).toBeVisible({ timeout: 20_000 })
   await expect(finished.getByText('Checksum matches')).toBeVisible()
   const row = page.getByRole('article', { name: 'one.iso' })
-  await expect(row.getByRole('button', { name: 'Expand one.iso' })).toHaveAttribute(
-    'aria-expanded',
-    'false'
-  )
-  await row.getByRole('button', { name: 'Expand one.iso' }).click()
-  await expect(row.getByRole('button', { name: 'Open' })).toBeVisible()
-  await expect(row.getByText('SHA-256 matches')).toBeVisible()
+  await expect(details(page, 'one.iso')).toHaveCount(0)
+  await row.getByRole('button', { name: 'Details for one.iso' }).click()
+  await expect(details(page, 'one.iso').getByRole('button', { name: 'Open' })).toBeVisible()
+  await expect(details(page, 'one.iso').getByText('SHA-256 matches')).toBeVisible()
 })
 
 test('the same link again: "Already downloading" and Show it; another link to the same file joins as a backup', async () => {
@@ -71,10 +95,10 @@ test('the same link again: "Already downloading" and Show it; another link to th
   await addThroughDialog(page, server.url('/ui/dup.bin'))
   await expect(page.getByRole('region', { name: 'Downloading' }).getByText('dup.bin')).toBeVisible()
   await addThroughDialog(page, server.url('/ui/dup.bin')).catch(() => {})
-  const already = page.getByRole('dialog', { name: 'Already downloading' })
+  const already = (await run.addWindow()).getByRole('dialog', { name: 'Already downloading' })
   await expect(already).toBeVisible()
   await already.getByRole('button', { name: 'Show it' }).click()
-  const row = page.getByRole('article', { name: 'dup.bin' })
+  const row = details(page, 'dup.bin')
   await expect(row.getByRole('list', { name: 'Links for dup.bin' })).toBeVisible()
   await addThroughDialog(page, server.url('/ui/elsewhere/dup.bin'))
   await expect(
@@ -94,7 +118,7 @@ test('only the name and size match: Mascot asks, and "Different file" downloads 
   const { page } = run
   await addThroughDialog(page, server.url('/ui/a/maybe.bin'))
   await addThroughDialog(page, server.url('/ui/b/maybe.bin')).catch(() => {})
-  const ask = page.getByRole('dialog', { name: 'Is this the same file?' })
+  const ask = (await run.addWindow()).getByRole('dialog', { name: 'Is this the same file?' })
   await expect(ask).toBeVisible()
   await ask.getByRole('button', { name: /Different file/ }).click()
   await expect
@@ -102,25 +126,24 @@ test('only the name and size match: Mascot asks, and "Different file" downloads 
     .toEqual(['maybe (2).bin', 'maybe.bin'])
 })
 
-test('many links at once, sorted into folders by type', async () => {
+test('many links at once all go to the usual folder', async () => {
   for (const name of ['m1.zip', 'm2.mp4', 'm3.pdf'])
     server.files.set(`/ui/many/${name}`, { body: randomFile(200_000) })
   run = await launch()
   const { page } = run
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByRole('button', { name: 'Many links' }).click()
+  const dialog = await run.addDialog()
   await dialog
-    .getByLabel('Paste links, one per line')
+    .getByLabel('Links')
     .fill(
       ['m1.zip', 'm2.mp4', 'm3.pdf'].map((n) => server.url(`/ui/many/${n}`)).join('\n') +
         '\nnot a link'
     )
-  await expect(dialog.getByText('3 links found')).toBeVisible()
+  await expect(dialog.getByText('3 links', { exact: true })).toBeVisible()
   await dialog.getByRole('button', { name: 'Add 3 downloads' }).click()
   const list = await run.until((l) => l.length === 3 && l.every((d) => d.status === 'done'))
   const folders = Object.fromEntries(list.map((d) => [d.name, d.folder.split(/[\\/]/).pop()]))
-  expect(folders).toEqual({ 'm1.zip': 'Archives', 'm2.mp4': 'Videos', 'm3.pdf': 'Documents' })
+  expect(folders).toEqual({ 'm1.zip': 'Downloads', 'm2.mp4': 'Downloads', 'm3.pdf': 'Downloads' })
 })
 
 test('searching filters every section', async () => {
@@ -143,35 +166,39 @@ test('networks: switch off, Backup, the last Always network, rename, remove and 
   run = await launch()
   const { page } = run
   await nav(page, 'Networks')
-  const wifi = page.getByRole('article', { name: 'Wi-Fi' })
-  await wifi
+  await openGroups(page)
+  const settingsOf = (name: string): Locator =>
+    page.getByRole('group', { name: `${name} settings` })
+  await netRow(page, 'Wi-Fi').click()
+  const wifiBackup = settingsOf('Wi-Fi')
     .getByRole('group', { name: 'When to use Wi-Fi' })
-    .getByRole('button', { name: 'Backup' })
-    .click()
-  await expect(
-    page.getByRole('region', { name: 'Backup' }).getByRole('article', { name: 'Wi-Fi' })
-  ).toBeVisible()
-  const eth = page.getByRole('article', { name: 'Ethernet' })
-  // Marked unavailable, but clicking it says why.
-  await eth
+    .getByRole('button', { name: 'As a backup' })
+  await wifiBackup.click()
+  await expect(wifiBackup).toHaveAttribute('aria-pressed', 'true')
+  // The last Always network can't be a backup too: it says why.
+  await netRow(page, 'Ethernet').click()
+  await settingsOf('Ethernet')
     .getByRole('group', { name: 'When to use Ethernet' })
-    .getByRole('button', { name: 'Backup' })
-    .dispatchEvent('click')
-  await expect(eth.getByText('Keep at least one network on Always')).toBeVisible()
-  await eth.getByRole('button', { name: 'Expand Ethernet' }).click()
-  await eth.getByRole('button', { name: 'Name, colour & icon' }).click()
-  await eth.getByLabel('Name').fill('Office cable')
-  await eth.getByRole('button', { name: 'Save' }).click()
-  await expect(page.getByRole('article', { name: 'Office cable' })).toBeVisible()
-  await expect(page.getByLabel('Networks in use').getByText('Office cable')).toBeVisible()
-  const backupWifi = page.getByRole('article', { name: 'Wi-Fi' })
-  await backupWifi.getByRole('switch', { name: 'Use Wi-Fi for downloads' }).click()
-  await expect(
-    page.getByRole('region', { name: 'Not used' }).getByRole('article', { name: 'Wi-Fi' })
-  ).toBeVisible()
-  await backupWifi.getByRole('button', { name: 'Expand Wi-Fi' }).click()
-  await backupWifi.getByRole('button', { name: 'Remove from this page' }).click()
-  await expect(page.getByRole('article', { name: 'Wi-Fi' })).toBeHidden()
+    .getByRole('button', { name: 'As a backup' })
+    .click()
+  await expect(page.getByRole('status')).toContainText('Keep at least one network on Always')
+  await settingsOf('Ethernet').getByLabel('Name').fill('Office cable')
+  await settingsOf('Ethernet').getByLabel('Name').press('Enter')
+  await expect(netRow(page, 'Office cable')).toBeVisible()
+  // The new name in the networks pop-up, which has a window of its own.
+  await page.locator('.inuse').click()
+  await expect
+    .poll(async () => {
+      const pop = run.app.windows().find((w) => w.url().endsWith('#pop'))
+      return pop ? await pop.locator('.pop').textContent() : ''
+    })
+    .toContain('Office cable')
+  await page.keyboard.press('Escape')
+  const use = page.getByRole('switch', { name: 'Use Wi-Fi for downloads' })
+  await use.click()
+  await expect(use).toHaveAttribute('aria-checked', 'false')
+  await settingsOf('Wi-Fi').getByRole('button', { name: 'Remove from this page' }).click()
+  await expect(netRow(page, 'Wi-Fi')).toBeHidden()
   await page.getByRole('button', { name: /device removed from this page/ }).click()
   const devices = page.getByRole('dialog', { name: 'All devices' })
   await devices
@@ -179,16 +206,18 @@ test('networks: switch off, Backup, the last Always network, rename, remove and 
     .getByRole('button', { name: 'Add to Networks' })
     .click()
   await devices.getByRole('button', { name: 'Done' }).click()
-  await expect(page.getByRole('article', { name: 'Wi-Fi' })).toBeVisible()
+  await openGroups(page)
+  await expect(netRow(page, 'Wi-Fi')).toBeVisible()
 })
 
 test('an unplugged network leaves the Networks page; All devices shows it as not connected', async () => {
   run = await launch()
   const { page } = run
   await nav(page, 'Networks')
-  await expect(page.getByRole('article', { name: 'Wi-Fi' })).toBeVisible()
+  await openGroups(page)
+  await expect(netRow(page, 'Wi-Fi')).toBeVisible()
   await run.call('testSetAdapters', 'Ethernet=127.0.0.2:ethernet')
-  await expect(page.getByRole('article', { name: 'Wi-Fi' })).toBeHidden()
+  await expect(netRow(page, 'Wi-Fi')).toBeHidden()
   await page.getByRole('button', { name: /All devices/ }).click()
   const wifi = page
     .getByRole('dialog', { name: 'All devices' })
@@ -198,7 +227,7 @@ test('an unplugged network leaves the Networks page; All devices shows it as not
   await expect(wifi).toBeHidden()
 })
 
-test('themes: Cream dark at first, light and dark tabs, and the secret special themes', async () => {
+test('themes: Cream dark at first, light or dark and a theme, and the secret special themes', async () => {
   run = await launch()
   const { page } = run
   const token = (name: string) => (): Promise<string> =>
@@ -210,30 +239,24 @@ test('themes: Cream dark at first, light and dark tabs, and the secret special t
   const bg = token('--bg')
   const isDark = (): Promise<boolean> =>
     page.evaluate(() => document.documentElement.classList.contains('dark'))
+  const pick = async (name: string): Promise<void> => {
+    await page.getByRole('button', { name: 'Theme', exact: true }).click()
+    await page.getByRole('option', { name }).click()
+  }
+  const mode = page.getByRole('group', { name: 'Light or dark' })
   // Nothing chosen (a first install): Cream dark, whatever the system's light or dark setting.
   expect((await run.call('initial')).settings.palette).toBeUndefined()
-  await expect.poll(accent).toBe('#eedab9')
-  expect(await bg()).toBe('#14100d')
+  await expect.poll(accent).toBe('#d5b997')
+  expect(await bg()).toBe('#161513')
   expect(await isDark()).toBe(true)
-  await nav(page, 'Settings')
-  const tabs = page.getByRole('tablist', { name: 'Themes' })
-  await expect(tabs.getByRole('tab')).toHaveText([/Light/, /Dark/])
-  await expect(page.getByText('Mode', { exact: true })).toHaveCount(0)
-  await tabs.getByRole('tab', { name: /Light/ }).click()
-  await expect(page.getByRole('group', { name: 'Light themes' }).getByRole('button')).toHaveCount(
-    10
-  )
-  await page
-    .getByRole('group', { name: 'Light themes' })
-    .getByRole('button', { name: 'Mint' })
-    .click()
+  await settingsTab(page, 'Theme')
+  await mode.getByRole('button', { name: 'Light' }).click()
+  await page.getByRole('button', { name: 'Theme', exact: true }).click()
+  await expect(page.getByRole('option')).toHaveCount(10)
+  await page.getByRole('option', { name: 'Mint' }).click()
   await expect.poll(bg).toBe('#f0f6f6')
   expect(await isDark()).toBe(false)
-  await tabs.getByRole('tab', { name: /Dark/ }).click()
-  await page
-    .getByRole('group', { name: 'Dark themes' })
-    .getByRole('button', { name: 'Mint' })
-    .click()
+  await mode.getByRole('button', { name: 'Dark' }).click()
   await expect.poll(isDark).toBe(true)
   await expect.poll(accent).toBe('#00ae80')
   expect((await run.call('initial')).settings.palette).toBe('mint-dark')
@@ -250,10 +273,22 @@ test('themes: Cream dark at first, light and dark tabs, and the secret special t
   expect((await run.call('initial')).settings.palette).toBe('aurora')
   await expect.poll(isDark).toBe(true)
   await expect(page.locator('.backdrop-page canvas')).toHaveCount(1)
-  await tabs.getByRole('tab', { name: /Special/ }).click()
-  const specials = page.getByRole('group', { name: 'Special themes' }).getByRole('button')
-  await expect(specials).toHaveCount(15)
-  await specials.filter({ hasText: 'Koi pond' }).click()
+  // The list holds the dark themes, special ones included, while a dark theme is on.
+  await page.getByRole('button', { name: 'Theme', exact: true }).click()
+  await expect(page.getByRole('option')).toHaveCount(17)
+  await expect(page.getByRole('option', { name: 'Koi pond' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  // Clicking the side already in use keeps the special theme.
+  await mode.getByRole('button', { name: 'Dark' }).click()
+  await page.waitForTimeout(300)
+  expect((await run.call('initial')).settings.palette).toBe('aurora')
+  // Switching sides from a special theme goes to Cream there, with that side's special themes.
+  await mode.getByRole('button', { name: 'Light' }).click()
+  await expect.poll(async () => (await run.call('initial')).settings.palette).toBe('cream-light')
+  await page.getByRole('button', { name: 'Theme', exact: true }).click()
+  await expect(page.getByRole('option')).toHaveCount(18)
+  await page.keyboard.press('Escape')
+  await pick('Koi pond')
   await expect.poll(isDark).toBe(false)
   expect((await run.call('initial')).settings.palette).toBe('koi')
   // The keys again hide them, and a special theme in use goes back to Cream.
@@ -262,10 +297,69 @@ test('themes: Cream dark at first, light and dark tabs, and the secret special t
   await expect(page.getByRole('status')).toContainText('Special themes hidden again')
   expect((await run.call('initial')).settings.palette).toBeUndefined()
   await expect(page.locator('.backdrop-page')).toHaveCount(0)
-  await expect(tabs.getByRole('tab')).toHaveCount(2)
+  await page.getByRole('button', { name: 'Theme', exact: true }).click()
+  await expect(page.getByRole('option')).toHaveCount(10)
 })
 
-test('queue: what is downloading shows too; run at once, reorder, and Download first swaps one in', async () => {
+test('queue: sharing and seeding switches; what each turns off is greyed out', async () => {
+  run = await launch()
+  const { page } = run
+  const now = (): Promise<{
+    torrentShare: boolean
+    seedAfter: boolean
+    seedRatio: number
+    seedHours: number
+  }> => run.call('updateSettings', {})
+  await settingsTab(page, 'Torrents')
+  const torrents = page.locator('.torrent-settings')
+  const share = torrents.getByRole('switch', { name: 'Share with others' })
+  const seed = torrents.getByRole('switch', { name: 'Seed when done' })
+  const amount = torrents.getByRole('checkbox', { name: 'Stop after sharing an amount' })
+  await expect(share).toHaveAttribute('aria-checked', 'true')
+  await expect(seed).toHaveAttribute('aria-checked', 'false')
+  // Seeding off: its limits are shown greyed out and can't be changed.
+  await expect(amount).toBeDisabled()
+  await expect(torrents.getByLabel('Stop after sharing, times its size')).toBeDisabled()
+  await expect(torrents.getByLabel('Stop after in hours')).toBeDisabled()
+  await seed.click()
+  await expect.poll(async () => (await now()).seedAfter).toBe(true)
+  await expect(amount).toBeChecked()
+  await expect(amount).toBeEnabled()
+  await expect(torrents.getByLabel('Stop after sharing, times its size')).toHaveValue('1')
+  await amount.click()
+  await expect.poll(async () => (await now()).seedRatio).toBe(0)
+  await expect(torrents.getByLabel('Stop after sharing, times its size')).toHaveCount(0)
+  await torrents.getByRole('checkbox', { name: 'Stop after a time' }).click()
+  await expect.poll(async () => (await now()).seedHours).toBe(0)
+  await amount.click()
+  await expect.poll(async () => (await now()).seedRatio).toBe(1)
+  // Sharing off: the upload limit and everything about seeding are greyed out.
+  await share.click()
+  await expect.poll(async () => (await now()).torrentShare).toBe(false)
+  await expect(seed).toBeDisabled()
+  await expect(amount).toBeDisabled()
+  await expect(torrents.getByLabel('Torrent upload limit in MB/s')).toBeDisabled()
+})
+
+test('Units: Mbps and Mb shows sizes in megabits too; Mbps and MB keeps them in bytes', async () => {
+  server.files.set('/ui/bits.bin', { body: randomFile(1024 * 1024) })
+  run = await launch()
+  const { page } = run
+  await run.call('add', { url: server.url('/ui/bits.bin') })
+  await run.until((l) => l[0]?.status === 'done')
+  await nav(page, 'Settings')
+  await page.getByRole('button', { name: 'Units' }).click()
+  await page.getByRole('option', { name: 'Mbps and Mb', exact: true }).click()
+  await nav(page, 'Downloads')
+  await expect(page.getByText('8.4 Mb', { exact: false }).first()).toBeVisible()
+  await nav(page, 'Settings')
+  await page.getByRole('button', { name: 'Units' }).click()
+  await page.getByRole('option', { name: 'Mbps and MB', exact: true }).click()
+  await nav(page, 'Downloads')
+  await expect(page.getByText('1.0 MB', { exact: false }).first()).toBeVisible()
+})
+
+test('queue: drag to reorder what waits, or into Downloading to start it now; More at once starts the next', async () => {
   for (const n of [1, 2, 3])
     server.files.set(`/ui/q/q${n}.bin`, { body: randomFile(4 * 1024 * 1024), rate: 20_000 })
   run = await launch()
@@ -273,14 +367,18 @@ test('queue: what is downloading shows too; run at once, reorder, and Download f
   await run.call('updateSettings', { runAtOnce: 1 })
   for (const n of [1, 2, 3])
     await run.call('add', { url: server.url(`/ui/q/q${n}.bin`), when: 'queue' })
-  await nav(page, 'Queue & schedule')
   const downloading = page.getByRole('region', { name: 'Downloading' })
-  const queued = page.getByRole('region', { name: 'Queued' })
+  const waiting = page.getByRole('region', { name: 'Waiting' })
   await expect(downloading.getByRole('article')).toHaveCount(1)
   await expect(downloading.getByRole('article', { name: 'q1.bin' })).toBeVisible()
-  await expect(queued.getByRole('article')).toHaveCount(2)
-  await queued.getByRole('button', { name: 'Move q3.bin up' }).click()
-  await expect(queued.getByRole('article').first()).toHaveAttribute('aria-label', 'q3.bin')
+  await expect(waiting.getByRole('article')).toHaveCount(2)
+  await drag(
+    page,
+    waiting.getByRole('article', { name: 'q3.bin' }),
+    waiting.getByRole('article', { name: 'q2.bin' })
+  )
+  await expect(waiting.getByRole('article').first()).toHaveAttribute('aria-label', 'q3.bin')
+  await settingsTab(page, 'Downloads')
   await page.getByRole('button', { name: 'More at once' }).click()
   const running = async (): Promise<string[]> =>
     (await run.list())
@@ -288,17 +386,11 @@ test('queue: what is downloading shows too; run at once, reorder, and Download f
       .map((d) => d.name)
       .sort()
   await expect.poll(running).toEqual(['q1.bin', 'q3.bin'])
+  await nav(page, 'Downloads')
   await expect(downloading.getByRole('article')).toHaveCount(2)
-  // Download first: q2 starts now; the one furthest back (q3) waits again, next in line.
-  await queued
-    .getByRole('article', { name: 'q2.bin' })
-    .getByRole('button', { name: 'Download first' })
-    .click()
-  await expect.poll(running).toEqual(['q1.bin', 'q2.bin'])
-  await expect(queued.getByRole('article')).toHaveCount(1)
-  await expect(queued.getByRole('article', { name: 'q3.bin' })).toContainText('Starts next')
-  await expect(downloading.getByRole('article', { name: 'q2.bin' })).toContainText('First')
-  expect((await run.list()).find((d) => d.name === 'q3.bin')!.received).toBeGreaterThan(0)
+  // Dragged into Downloading: q2 starts now.
+  await drag(page, waiting.getByRole('article', { name: 'q2.bin' }), downloading.locator('.drop'))
+  await expect.poll(async () => (await running()).includes('q2.bin')).toBe(true)
 })
 
 test('pause and resume from the row; Ctrl-click selects rows for one action', async () => {
@@ -314,11 +406,11 @@ test('pause and resume from the row; Ctrl-click selects rows for one action', as
   await expect(page.getByRole('button', { name: 'Pause p1.bin' })).toBeVisible()
   await page
     .getByRole('article', { name: 'p1.bin' })
-    .locator('.row')
+    .locator('.main')
     .click({ modifiers: ['Control'] })
   await page
     .getByRole('article', { name: 'p2.bin' })
-    .locator('.row')
+    .locator('.main')
     .click({ modifiers: ['Control'] })
   const selection = page.getByRole('region', { name: 'Selection' })
   await expect(selection).toContainText('2 selected')
@@ -335,7 +427,7 @@ test('a virtual adapter starts removed, can be added to the Networks page and re
     .getByRole('navigation', { name: 'Pages' })
     .getByRole('button', { name: 'Networks' })
     .click()
-  const vm = page.getByRole('article', { name: 'vEthernet (WSL)' })
+  const vm = netRow(page, 'vEthernet (WSL)')
   await expect(vm).toBeHidden()
   const dialog = page.getByRole('dialog', { name: 'All devices' })
   const inDialog = dialog.getByRole('article', { name: 'vEthernet (WSL)' })
@@ -344,14 +436,18 @@ test('a virtual adapter starts removed, can be added to the Networks page and re
     await inDialog.getByRole('button', { name: 'Add to Networks' }).click()
     await expect(inDialog.getByRole('button', { name: 'Remove' })).toBeVisible()
     await dialog.getByRole('button', { name: 'Done' }).click()
+    await openGroups(page)
     await expect(vm).toBeVisible()
     await vm.click()
-    await vm.getByRole('button', { name: 'Remove from this page' }).click()
+    await page
+      .getByRole('group', { name: 'vEthernet (WSL) settings' })
+      .getByRole('button', { name: 'Remove from this page' })
+      .click()
     await expect(vm).toBeHidden()
   }
   // Only virtual adapters: they still start removed.
   await run.call('testSetAdapters', 'Hyper-V=127.0.0.4:virtual')
-  await expect(page.getByRole('article', { name: 'Hyper-V' })).toBeHidden()
+  await expect(netRow(page, 'Hyper-V')).toBeHidden()
 })
 
 test('Ctrl+V outside a text field adds the copied link', async () => {
@@ -360,30 +456,33 @@ test('Ctrl+V outside a text field adds the copied link', async () => {
   await run.call('copyText', 'https://example.com/file.zip')
   await page.locator('main').click({ position: { x: 5, y: 5 } })
   await page.keyboard.press('Control+v')
-  await expect(page.getByRole('dialog', { name: 'Add download' })).toBeVisible()
-  await expect(
-    page.getByRole('dialog', { name: 'Add download' }).locator('textarea, input').first()
-  ).toHaveValue(/example\.com\/file\.zip/)
+  await expect(await run.addDialog()).toBeVisible()
+  await expect((await run.addDialog()).locator('textarea, input').first()).toHaveValue(
+    /example\.com\/file\.zip/
+  )
 })
 
-test('the network row previews the icon, colour and name while editing', async () => {
+test('a network’s icon and name change as they’re picked', async () => {
   run = await launch({ adapters: 'Ethernet=127.0.0.2:ethernet' })
   const { page } = run
-  await page
-    .getByRole('navigation', { name: 'Pages' })
-    .getByRole('button', { name: 'Networks' })
-    .click()
-  const eth = page.getByRole('article', { name: 'Ethernet' })
-  await eth.click()
-  await eth.getByRole('button', { name: 'Name, colour & icon' }).click()
-  const tile = eth.locator('.net-tile')
+  await nav(page, 'Networks')
+  await openGroups(page)
+  await netRow(page, 'Ethernet').click()
+  const tile = netRow(page, 'Ethernet').locator('.ft')
   const before = await tile.innerHTML()
-  await eth.getByRole('button', { name: 'Satellite' }).click()
+  const edit = page.getByRole('group', { name: 'Ethernet settings' })
+  await edit.getByRole('button', { name: 'Satellite' }).click()
   await expect.poll(() => tile.innerHTML()).not.toBe(before)
-  await eth.getByLabel('Name').fill('Office line')
-  await expect(eth.locator('.row .name')).toContainText('Office line')
-  await eth.getByRole('button', { name: 'Cancel' }).click()
-  await expect.poll(() => tile.innerHTML()).toBe(before)
+  await edit.getByLabel('Name').fill('Office line')
+  await edit.getByLabel('Name').press('Enter')
+  await expect(netRow(page, 'Office line')).toBeVisible()
+  // Reset puts back the system's name and its own icon.
+  await page
+    .getByRole('group', { name: 'Office line settings' })
+    .getByRole('button', { name: 'Reset name, icon and group' })
+    .click()
+  await expect(netRow(page, 'Ethernet')).toBeVisible()
+  await expect.poll(() => netRow(page, 'Ethernet').locator('.ft').innerHTML()).toBe(before)
 })
 
 test('a finished download’s checksum can be added from its row and is checked', async () => {
@@ -393,15 +492,15 @@ test('a finished download’s checksum can be added from its row and is checked'
   const { page } = run
   await run.call('add', { url: server.url('/ui/sum.bin') })
   await run.until((l) => l[0].status === 'done')
-  const row = page.getByRole('article', { name: 'sum.bin' })
-  await expect(row).toContainText('Not verified')
-  await row.click()
+  await page.getByRole('button', { name: 'Details for sum.bin' }).click()
+  const row = details(page, 'sum.bin')
+  await expect(row).toContainText('None given')
   await row.getByRole('button', { name: 'Add' }).click()
   await row.getByLabel('Checksum').fill('zz')
   await expect(row).toContainText('doesn’t look like')
   await row.getByLabel('Checksum').fill(sha256(body))
   await row.getByRole('button', { name: 'Check file' }).click()
-  await expect(row).toContainText('Checksum matches')
+  await expect(row).toContainText('SHA-256 matches')
 })
 
 test('adding a file that is already in the folder asks first; Download again keeps both', async () => {
@@ -415,13 +514,13 @@ test('adding a file that is already in the folder asks first; Download again kee
   await run.until((l) => l.length === 0)
   const add = async (): Promise<void> => {
     await page.getByRole('button', { name: 'Add download' }).first().click()
-    const dialog = page.getByRole('dialog', { name: 'Add download' })
-    await dialog.getByLabel('Link or magnet').fill(url)
+    const dialog = await run.addDialog()
+    await dialog.getByLabel('Links').fill(url)
     await expect(dialog.getByLabel('Save as')).toHaveValue('twice.zip')
     await dialog.getByRole('button', { name: 'Add download' }).click()
   }
   await add()
-  const ask = page.getByRole('dialog', { name: 'This file is already there' })
+  const ask = (await run.addWindow()).getByRole('dialog', { name: 'This file is already there' })
   await expect(ask).toContainText('twice.zip')
   await expect(ask.locator('.sheet-foot button')).toHaveText([
     'Show in folder',
@@ -430,7 +529,7 @@ test('adding a file that is already in the folder asks first; Download again kee
   ])
   await ask.getByRole('button', { name: 'Skip' }).click()
   await expect(ask).toBeHidden()
-  await expect(page.getByRole('dialog', { name: 'Add download' })).toBeHidden()
+  await expect(await run.addDialog()).toBeHidden()
   expect(await run.list()).toEqual([])
   await add()
   await ask.getByRole('button', { name: 'Download again' }).click()
@@ -451,11 +550,8 @@ test('many links: all checked first (trying again when a server stumbles); dupli
   for (const n of ['a.bin', 'd.bin']) await run.call('add', { url: server.url(`/ui/six/${n}`) })
   await run.until((l) => l.length === 2 && l.every((d) => d.status === 'done'))
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByRole('button', { name: 'Many links' }).click()
-  await dialog
-    .getByLabel('Paste links, one per line')
-    .fill(names.map((n) => server.url(`/ui/six/${n}`)).join('\n'))
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(names.map((n) => server.url(`/ui/six/${n}`)).join('\n'))
   await dialog.getByRole('button', { name: 'Add 6 downloads' }).click()
   // The window closes at once; a panel in the corner carries on.
   await expect(dialog).toBeHidden()
@@ -497,8 +593,8 @@ test('rules: made in Settings, they choose the folder and name for one link and 
   run = await launch()
   const { page } = run
   const videos = join(run.userData, 'Clips')
-  await nav(page, 'Settings')
-  const card = page.locator('.card', { hasText: 'Folder & name rules' })
+  await settingsTab(page, 'Downloads')
+  const card = page.getByRole('group', { name: 'Folder & name rules' })
   await expect(card).toContainText('No rules.')
   // A rule made in the window: .iso files renamed.
   await card.getByRole('button', { name: 'Add rule' }).click()
@@ -516,16 +612,15 @@ test('rules: made in Settings, they choose the folder and name for one link and 
   await expect(card).toContainText('File is a video')
   // One link: the rule is shown, and used.
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByLabel('Link or magnet').fill(server.url('/ui/rules/disk.iso'))
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(server.url('/ui/rules/disk.iso'))
   await expect(dialog.getByText('Set by your rule “File ends in .ISO')).toBeVisible()
   await dialog.getByRole('button', { name: 'Add download' }).click()
   await run.until((l) => l.some((d) => d.name === 'disk-copy.iso' && d.status === 'done'))
   // Many links: each by its own rule; no rule, the usual folder.
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  await dialog.getByRole('button', { name: 'Many links' }).click()
   await dialog
-    .getByLabel('Paste links, one per line')
+    .getByLabel('Links')
     .fill(['clip.mp4', 'other.bin'].map((n) => server.url(`/ui/rules/${n}`)).join('\n'))
   await dialog.getByRole('button', { name: 'Add 2 downloads' }).click()
   const list = await run.until((l) => l.length === 3 && l.every((d) => d.status === 'done'))
@@ -535,7 +630,7 @@ test('rules: made in Settings, they choose the folder and name for one link and 
   expect(existsSync(join(videos, 'clip.mp4'))).toBe(true)
   // Deleted: .iso files keep their own name again.
   await card
-    .locator('.rule', { hasText: 'File ends in .ISO' })
+    .locator('.prow', { hasText: 'File ends in .ISO' })
     .getByRole('button', { name: 'Delete' })
     .click()
   await expect(card).not.toContainText('File ends in .ISO')
@@ -549,8 +644,8 @@ test('rules: made in Settings, they choose the folder and name for one link and 
 test('Settings shows this version and the update choices', async () => {
   run = await launch()
   const { page } = run
-  await nav(page, 'Settings')
-  const card = page.locator('.card', { hasText: 'Updates' })
+  await settingsTab(page, 'Updates')
+  const card = page.getByRole('tabpanel', { name: 'Updates' })
   await expect(card).toContainText(`Mascot ${(await run.call('initial')).version}`)
   // Tests run the app from source: updates only work in the installed app.
   await expect(card.locator('.update-line')).toHaveText('Updates work in the installed app.')
@@ -570,7 +665,7 @@ test('Mascot offers the browser extension once; Settings offers it while it isn�
   await banner.getByRole('button', { name: 'Not now' }).click()
   await expect(banner).toBeHidden()
   expect((await run.call('initial')).settings.extensionOffered).toBe(true)
-  await nav(page, 'Settings')
+  await settingsTab(page, 'Browser extension')
   await expect(page.getByRole('button', { name: 'Add to browser' })).toBeVisible()
   // Not offered again after a restart.
   const userData = run.userData
@@ -591,15 +686,10 @@ test('many links go in as one group with progress shown; the group pauses, resum
   run = await launch()
   const { page } = run
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByRole('button', { name: 'Many links' }).click()
-  await dialog
-    .getByLabel('Paste links, one per line')
-    .fill(names.map((n) => server.url(`/ui/grp/${n}`)).join('\n'))
-  await expect(dialog.getByRole('switch', { name: 'Add as one group' })).toHaveAttribute(
-    'aria-checked',
-    'true'
-  )
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(names.map((n) => server.url(`/ui/grp/${n}`)).join('\n'))
+  // More options starts open.
+  await expect(dialog.getByRole('button', { name: 'Group' })).toContainText('A new group')
   const groupName = dialog.getByLabel('Group name')
   await expect(groupName).toHaveAttribute('placeholder', 'project')
   await groupName.fill('Project files')
@@ -631,7 +721,7 @@ test('many links go in as one group with progress shown; the group pauses, resum
   // Delete the group: everything in it goes.
   await group.getByRole('button', { name: 'Delete group…' }).click()
   const ask = page.getByRole('dialog', { name: 'Delete 3 downloads?' })
-  await ask.getByRole('button', { name: 'Delete' }).click()
+  await ask.getByRole('button', { name: /^(Delete|Keep files)$/ }).click()
   await run.until((l) => l.length === 0)
 })
 
@@ -684,7 +774,7 @@ test('Run at once takes any number, typed or with − and +, and can be turned o
     server.files.set(`/ui/ra/${i}.bin`, { body: randomFile(400_000), rate: 20_000 })
   run = await launch()
   const { page } = run
-  await nav(page, 'Queue & schedule')
+  await settingsTab(page, 'Downloads')
   const box = page.getByLabel('Run at once', { exact: true })
   await box.fill('100')
   await box.press('Enter')
@@ -754,13 +844,17 @@ test('Retry shows it is retrying, and says so when the download fails again', as
 for (const [found, says] of [
   ['current', /You have the latest version \(\d+\.\d+\.\d+\)\./],
   ['available', 'Mascot 9.9.9 is available.'],
-  ['error', 'Couldn’t check for updates. Check your internet connection and try again.']
+  ['error', 'Couldn’t check for updates. Check your internet connection and try again.'],
+  [
+    'refused',
+    'Mascot 9.9.9 couldn’t be confirmed as a real Mascot update, so it won’t be installed.'
+  ]
 ] as const) {
   test(`Check for updates shows it's checking, then says what it found (${found})`, async () => {
     run = await launch({ env: { MASCOT_TEST_UPDATES: found } })
     const { page } = run
-    await nav(page, 'Settings')
-    const card = page.locator('.card', { hasText: 'Updates' })
+    await settingsTab(page, 'Updates')
+    const card = page.getByRole('tabpanel', { name: 'Updates' })
     await card.getByRole('button', { name: 'Check for updates' }).click()
     await expect(card.getByRole('button', { name: 'Checking…' })).toBeDisabled()
     await expect(page.locator('.toast')).toHaveText(says)
@@ -782,16 +876,16 @@ test('rules: a Torrents rule chooses the folder for a magnet link; a name rule i
     rules: [{ id: 't', match: 'type', value: 'Torrents', folder: torrents }]
   })
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
+  const dialog = await run.addDialog()
   await dialog
-    .getByLabel('Link or magnet')
+    .getByLabel('Links')
     .fill('magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Some+Show')
   await expect(dialog.getByText('Set by your rule “File is a torrent')).toBeVisible()
-  await expect(dialog.getByLabel('Save to')).toHaveValue(/My torrents$/)
+  await expect(dialog.getByRole('button', { name: 'Save to' })).toContainText('My torrents')
   await dialog.getByRole('button', { name: 'Cancel' }).click()
   // A rule on the name, made in Settings.
-  await nav(page, 'Settings')
-  const card = page.locator('.card', { hasText: 'Folder & name rules' })
+  await settingsTab(page, 'Downloads')
+  const card = page.getByRole('group', { name: 'Folder & name rules' })
   await card.getByRole('button', { name: 'Add rule' }).click()
   await card.getByRole('button', { name: 'Name contains' }).click()
   await card.getByLabel('Name', { exact: true }).fill('S01E')
@@ -800,7 +894,7 @@ test('rules: a Torrents rule chooses the folder for a magnet link; a name rule i
   await card.getByRole('button', { name: 'Save rule' }).click()
   await expect(card).toContainText('Name contains “S01E”')
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  await dialog.getByLabel('Link or magnet').fill(server.url('/ui/nr/Show.S01E02.mkv'))
+  await dialog.getByLabel('Links').fill(server.url('/ui/nr/Show.S01E02.mkv'))
   await expect(dialog.getByText('Set by your rule “Name contains “S01E”')).toBeVisible()
   await dialog.getByRole('button', { name: 'Add download' }).click()
   const [d] = await run.until((l) => l.length === 1 && l[0].status === 'done')
@@ -817,4 +911,197 @@ test('someone who chose Copper (an earlier theme) gets Cream, light or dark as t
   writeFileSync(file, JSON.stringify({ ...saved, palette: 'copper-dark' }))
   run = await launch({ userData })
   expect((await run.call('initial')).settings.palette).toBe('cream-dark')
+})
+
+test('Add download is its own window: the main window can be closed to the tray while adding', async () => {
+  server.files.set('/ui/own-window.bin', { body: randomFile(256 * 1024) })
+  run = await launch()
+  const { page, app } = run
+  await page.getByRole('button', { name: 'Add download' }).first().click()
+  const dialog = await run.addDialog()
+  const add = await run.addWindow()
+  const parentless = await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows().every((w) => w.getParentWindow() === null)
+  )
+  expect(parentless).toBe(true)
+  // Closing the main window (to the tray) leaves Add download open and working.
+  await app.evaluate(({ BrowserWindow }) => {
+    const main = BrowserWindow.getAllWindows().find((w) => !w.webContents.getURL().endsWith('#add'))
+    main!.close()
+  })
+  expect(add.isClosed()).toBe(false)
+  await dialog.getByLabel('Links').fill(server.url('/ui/own-window.bin'))
+  await expect(dialog.getByLabel('Save as')).toHaveValue('own-window.bin')
+  await dialog.getByRole('button', { name: 'Add download' }).click()
+  await run.until((l) => l.some((d) => d.name === 'own-window.bin' && d.status === 'done'))
+})
+
+test('a link can go into a group already in the list, from More options', async () => {
+  server.files.set('/ui/into/a.bin', { body: randomFile(200_000) })
+  server.files.set('/ui/into/b.bin', { body: randomFile(200_000) })
+  server.files.set('/ui/into/c.bin', { body: randomFile(200_000) })
+  server.files.set('/ui/into/d.bin', { body: randomFile(200_000) })
+  run = await launch()
+  const { page } = run
+  const docs = { id: 'docs', name: 'Docs' }
+  await run.call('add', { url: server.url('/ui/into/a.bin'), group: docs })
+  await run.call('add', { url: server.url('/ui/into/b.bin'), group: docs })
+  await run.until((l) => l.filter((d) => d.group?.id === 'docs').length === 2)
+  await page.getByRole('button', { name: 'Add download' }).first().click()
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(server.url('/ui/into/c.bin'))
+  await expect(dialog.getByLabel('Save as')).toHaveValue('c.bin')
+  const group = dialog.getByRole('button', { name: 'Group' })
+  await expect(group).toContainText('No group')
+  await group.click()
+  await dialog.getByRole('option', { name: 'Docs' }).click()
+  await dialog.getByRole('button', { name: 'Add download' }).click()
+  await run.until((l) => l.some((d) => d.name === 'c.bin' && d.group?.id === 'docs'))
+  // Once all three are done, the group has one row, in Finished, with all three.
+  await run.until(
+    (l) => l.filter((d) => d.group?.id === 'docs' && d.status === 'done').length === 3
+  )
+  await expect(page.getByLabel('Docs (group)')).toHaveCount(1)
+  await expect(
+    page.getByRole('region', { name: 'Finished' }).getByLabel('Docs (group)')
+  ).toContainText('3 files')
+  // One link can start a new group too.
+  await page.getByRole('button', { name: 'Add download' }).first().click()
+  const again = await run.addDialog()
+  await again.getByLabel('Links').fill(server.url('/ui/into/d.bin'))
+  await expect(again.getByLabel('Save as')).toHaveValue('d.bin')
+  await again.getByRole('button', { name: 'Group' }).click()
+  await again.getByRole('option', { name: 'A new group' }).click()
+  await again.getByLabel('Group name').fill('Solo')
+  await again.getByRole('button', { name: 'Add download' }).click()
+  await run.until((l) => l.some((d) => d.name === 'd.bin' && d.group?.name === 'Solo'))
+})
+
+test('a group with files in several states shows in each section with just those files', async () => {
+  server.files.set('/ui/split/done.bin', { body: randomFile(100_000) })
+  server.files.set('/ui/split/slow.bin', { body: randomFile(8_000_000), rate: 40_000 })
+  server.files.set('/ui/split/gone.bin', { body: randomFile(2_000_000), rate: 40_000 })
+  run = await launch()
+  const { page } = run
+  const course = { id: 'course', name: 'Course' }
+  for (const f of ['done', 'slow', 'gone'])
+    await run.call('add', { url: server.url(`/ui/split/${f}.bin`), group: course })
+  // One fails part way, as a link that's gone would.
+  const gone = server.files.get('/ui/split/gone.bin')!
+  server.files.set('/ui/split/gone.bin', { ...gone, failWith: { status: 404, times: Infinity } })
+  const g = (await run.list()).find((d) => d.name === 'gone.bin')!
+  await run.call('act', [g.id], 'pause')
+  await run.call('act', [g.id], 'resume')
+  await run.until(
+    (l) =>
+      l.some((d) => d.name === 'done.bin' && d.status === 'done') &&
+      l.some((d) => d.name === 'gone.bin' && d.status === 'failed')
+  )
+  const rowIn = (section: string): Locator =>
+    page.getByRole('region', { name: section }).getByLabel('Course (group)')
+  await expect(rowIn('Downloading')).toContainText('1 of 3 files')
+  await expect(rowIn('Needs attention')).toContainText('1 of 3 files')
+  await expect(rowIn('Finished')).toContainText('1 of 3 files')
+  // Each opens to its own files only.
+  await rowIn('Finished').getByRole('button', { name: 'Expand Course' }).click()
+  await expect(rowIn('Finished').getByRole('article')).toHaveCount(1)
+  await expect(rowIn('Finished')).toContainText('done.bin')
+  await expect(rowIn('Finished').getByRole('button', { name: 'Delete this file…' })).toBeVisible()
+  await expect(rowIn('Downloading').getByRole('article')).toHaveCount(0)
+})
+
+test('Speed: the total limit and the limit in force now; slow mode became a total limit', async () => {
+  run = await launch()
+  const { page } = run
+  await nav(page, 'Speed')
+  const card = page.getByRole('region', { name: 'All downloads' })
+  await expect(card.getByRole('status')).toHaveText('Now: No total limit')
+  await expect(card.getByRole('switch', { name: 'Slow mode' })).toHaveCount(0)
+  // Slow mode saved before 0.9.0: its 4.2 Mbps (512 KB/s) becomes the total limit...
+  await run.call('updateSettings', { slowMode: true } as never)
+  await expect.poll(async () => (await run.call('initial')).settings.speedLimit).toBe(512 * 1024)
+  await expect(card.getByRole('status')).toHaveText('Now: 512 KB/s')
+  // ...unless the total limit was lower already.
+  const limit = card.getByLabel('Total speed limit in MB/s')
+  await limit.fill('0.25')
+  await limit.press('Tab')
+  await expect(card.getByRole('status')).toHaveText('Now: 256 KB/s')
+  await run.call('updateSettings', { slowMode: true } as never)
+  expect((await run.call('initial')).settings.speedLimit).toBe(256 * 1024)
+  // The limit for set hours is here, with its week; Schedule keeps only the download hours.
+  await expect(card.getByRole('switch', { name: 'Speed limit for set hours' })).toBeVisible()
+  // Any days: Tuesday only, and the old "every day" is read as all seven.
+  const days = card.getByRole('group', { name: 'Speed limit days' })
+  for (const d of ['Monday', 'Wednesday', 'Thursday', 'Friday'])
+    await days.getByRole('button', { name: d }).click()
+  await expect
+    .poll(async () => (await run.call('initial')).settings.limitWindow.days)
+    .toEqual([false, false, true, false, false, false, false])
+  await run.call('updateSettings', {
+    limitWindow: { ...(await run.call('initial')).settings.limitWindow, days: 'everyday' }
+  } as never)
+  expect((await run.call('initial')).settings.limitWindow.days).toEqual(Array(7).fill(true))
+  // The last day stays on.
+  await run.call('updateSettings', {
+    limitWindow: {
+      ...(await run.call('initial')).settings.limitWindow,
+      enabled: true,
+      from: '22:00',
+      to: '06:00',
+      days: [false, false, true, false, false, false, false]
+    }
+  })
+  await days.getByRole('button', { name: 'Tuesday' }).click()
+  await page.waitForTimeout(200)
+  expect((await run.call('initial')).settings.limitWindow.days[2]).toBe(true)
+  // Tuesday 22:00–06:00 runs into Wednesday morning: drawn on Tuesday's evening and Wednesday's
+  // early hours, the way the limit applies it.
+  const tracks = card.locator('.wtrack')
+  await expect(tracks.nth(1).locator('.wseg')).toHaveCount(1)
+  await expect(tracks.nth(2).locator('.wseg')).toHaveCount(1)
+  expect(
+    await tracks
+      .nth(2)
+      .locator('.wseg')
+      .evaluate((e) => parseFloat(e.style.left))
+  ).toBe(0)
+  expect(
+    await tracks
+      .nth(1)
+      .locator('.wseg')
+      .evaluate((e) => parseFloat(e.style.left))
+  ).toBe(91.67)
+  await expect(card.locator('.week')).toHaveCount(1)
+  await nav(page, 'Schedule')
+  await expect(page.getByRole('switch', { name: 'Download hours' })).toBeVisible()
+  await expect(page.getByRole('switch', { name: 'Speed limit for set hours' })).toHaveCount(0)
+  await expect(page.getByText('until a date')).toHaveCount(0)
+  // Hours saved with an end date (before 0.9.1): one that has passed turns them off.
+  const hours = (await run.call('initial')).settings.hours
+  await run.call('updateSettings', {
+    hours: { ...hours, enabled: true, until: '2020-01-01' }
+  } as never)
+  expect((await run.call('initial')).settings.hours.enabled).toBe(false)
+  await run.call('updateSettings', {
+    hours: { ...hours, enabled: true, until: '2999-01-01' }
+  } as never)
+  expect((await run.call('initial')).settings.hours).toEqual({ ...hours, enabled: true })
+})
+
+test('the Add window is no taller than its form, with More options closed or open', async () => {
+  run = await launch()
+  const { page } = run
+  await page.locator('.side .add').click()
+  const add = await run.addWindow()
+  await add.getByLabel('Links').waitFor()
+  // The footer's buttons sit right under the form: no empty band (the old 420 floor left one).
+  const gap = (): Promise<number> =>
+    add.evaluate(() => {
+      const body = document.querySelector('.sheet .mbody') as HTMLElement
+      const last = body.lastElementChild!.getBoundingClientRect().bottom
+      return body.getBoundingClientRect().bottom - last
+    })
+  await expect.poll(gap).toBeLessThan(40)
+  await add.getByRole('button', { name: 'More options' }).click()
+  await expect.poll(gap).toBeLessThan(40)
 })

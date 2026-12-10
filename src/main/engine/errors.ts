@@ -7,7 +7,9 @@ export class DownloadError extends Error {
     readonly scope: 'source' | 'network' | 'busy' | 'fatal',
     readonly retryAfterMs?: number,
     /** The server turned the link down: it has probably expired. */
-    readonly expired = false
+    readonly expired = false,
+    /** The server's answer, when it refused (401, 403…). */
+    readonly status?: number
   ) {
     super(message)
   }
@@ -18,7 +20,7 @@ export function httpError(status: number, retryAfter?: string): DownloadError {
   if (status === 429 || status === 503)
     return new DownloadError('The server is busy', 'busy', after)
   const gone = (message: string): DownloadError =>
-    new DownloadError(message, 'source', undefined, true)
+    new DownloadError(message, 'source', undefined, true, status)
   if (status === 401) return gone('The server asks for a sign-in')
   if (status === 403) return gone('The server refused access (403)')
   if (status === 404) return gone('The file isn’t on the server any more (404)')

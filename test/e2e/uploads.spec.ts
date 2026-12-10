@@ -13,7 +13,8 @@ test('torrent uploads are shown, and their limit can change during a download', 
   const dir = mkdtempSync(join(tmpdir(), 'mascot-up-'))
   mkdirSync(join(dir, 'seed', 'SecretPack'), { recursive: true })
   mkdirSync(join(dir, 'other'))
-  writeFileSync(join(dir, 'seed', 'SecretPack', 'private.bin'), randomFile(60_000_000))
+  // Big enough to still be downloading after every step below.
+  writeFileSync(join(dir, 'seed', 'SecretPack', 'private.bin'), randomFile(100_000_000))
   const { default: WebTorrent } = await import('webtorrent')
   const opts: any = {
     dht: false,
@@ -47,7 +48,7 @@ test('torrent uploads are shown, and their limit can change during a download', 
     const info = await run.call('torrentInfo', { magnet })
     const { id } = await run.call('add', { url: magnet, torrent: { source: { magnet }, info } })
     await run.until((l) => (l[0]?.uploadSpeed ?? 0) > 500_000, 30_000)
-    await expect(run.page.getByText(/^Uploading/)).toBeVisible()
+    await expect(run.page.getByText(/^uploading/i)).toBeVisible()
     const free = await rate(4000)
 
     await run.call('updateSettings', { torrentUploadLimit: 300_000 })
@@ -59,10 +60,18 @@ test('torrent uploads are shown, and their limit can change during a download', 
     await run.page.waitForTimeout(4000)
     const low = await rate()
 
-    await run.call('updateSettings', { torrentUploadLimit: 0 })
-    await run.page.waitForTimeout(2000)
+    // Sharing off: nothing goes to the other, while Mascot still downloads.
+    await run.call('updateSettings', { torrentUploadLimit: 0, torrentShare: false })
+    await run.page.waitForTimeout(1500)
+    const off = await rate(4000)
+    const downloading = (await run.list())[0].speed
+    await run.call('updateSettings', { torrentShare: true })
+    await run.page.waitForTimeout(1500)
     const freeAgain = await rate(4000)
-    console.log('upload', { free, limited, shown, low, freeAgain }, (await run.list())[0].status)
+    console.log('upload', { free, limited, shown, low, off, downloading, freeAgain })
+    // At most the end of a block already on its way.
+    expect(off).toBeLessThan(4_000)
+    expect(downloading).toBeGreaterThan(0)
     expect(free).toBeGreaterThan(600_000)
     expect(limited).toBeGreaterThan(100_000)
     expect(limited).toBeLessThan(360_000)
@@ -197,15 +206,25 @@ test('a very low upload limit slows uploads, not downloads', async () => {
     await run.call('add', { url: magnet, torrent: { source: { magnet }, info } })
     await run.until((l) => (l[0]?.received ?? 0) > 3_000_000, 30_000)
     const [from, at] = [(await run.list())[0].received, Date.now()]
-    await run.page.waitForTimeout(6000)
+    // The upload speed shown is what's shared, not the requests for what's downloaded.
+    let shown = 0
+    for (let i = 0; i < 12; i++) {
+      await run.page.waitForTimeout(500)
+      shown = Math.max(shown, (await run.list())[0].uploadSpeed ?? 0)
+    }
     const down = (((await run.list())[0].received - from) * 1000) / (Date.now() - at)
     console.log(
       'download with a 125 B/s upload limit:',
       Math.round(down / 1000),
       'KB/s | the other got',
       got.received,
-      'bytes'
+      'bytes | shown',
+      Math.round(shown),
+      'B/s'
     )
+    expect(shown).toBeLessThan(1000)
+    // Still shown while it's next to nothing, so it's clear the torrent can upload.
+    await expect(run.page.getByText(/^uploading \d+ (Kbps|KB\/s)/i)).toBeVisible()
     // The seeder sends up to 1.5 MB/s; requests mustn't wait behind the upload limit.
     expect(down).toBeGreaterThan(800_000)
     // At most what the limit allows in this time, plus one block.

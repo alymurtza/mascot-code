@@ -38,6 +38,20 @@ export class Swarm {
   }
 
   /** Someone with none of it, who's told about no one. */
+  /** Someone with a torrent of one file (no folder). */
+  async seedOne(
+    name: string,
+    body: Buffer,
+    torrent: object = {}
+  ): Promise<{ client: any; torrent: any }> {
+    const full = join(this.dir, 'one', name)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, body)
+    const client = await this.client({})
+    const t: any = await new Promise((r) => client.seed(full, { announce: [], ...torrent }, r))
+    return { client, torrent: t }
+  }
+
   async leecher(
     torrentFile: Uint8Array,
     options: object = {}

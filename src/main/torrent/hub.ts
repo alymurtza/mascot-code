@@ -14,6 +14,7 @@ import { DownloadError } from '../engine/errors'
 import { SpeedMeter } from '../engine/meter'
 import { log, logProblem } from '../log'
 import { testMode } from '../net/adapters'
+import { drive } from '../drive'
 
 type Listener = (message: FromWorker) => void
 
@@ -26,6 +27,7 @@ export class TorrentHub {
   private lastLimit: ToWorker | null = null
   private lastNetworkLimits: ToWorker | null = null
   private lastUploadLimit: ToWorker | null = null
+  private lastSharing: ToWorker | null = null
   /** Bytes/s per network received over torrents (for the speed graph), and sent. */
   private readonly meters = new Map<string, SpeedMeter>()
   private readonly sentMeters = new Map<string, SpeedMeter>()
@@ -40,6 +42,8 @@ export class TorrentHub {
     })
     child.on('message', (message: FromWorker) => {
       if (message.type === 'usage') {
+        drive.writes.add(message.written)
+        drive.reads.add(message.read)
         for (const [meters, counts] of [
           [this.meters, message.bytes],
           [this.sentMeters, message.sent]
@@ -66,6 +70,7 @@ export class TorrentHub {
     if (this.lastLimit) child.postMessage(this.lastLimit)
     if (this.lastNetworkLimits) child.postMessage(this.lastNetworkLimits)
     if (this.lastUploadLimit) child.postMessage(this.lastUploadLimit)
+    if (this.lastSharing) child.postMessage(this.lastSharing)
     return child
   }
 
@@ -101,6 +106,13 @@ export class TorrentHub {
     if (this.lastUploadLimit?.type === 'uploadLimit' && this.lastUploadLimit.rate === rate) return
     this.lastUploadLimit = { type: 'uploadLimit', rate }
     this.child?.postMessage(this.lastUploadLimit)
+  }
+
+  /** Whether torrents send anything to others (off: no uploads, even while downloading). */
+  setSharing(on: boolean): void {
+    if (this.lastSharing?.type === 'sharing' && this.lastSharing.on === on) return
+    this.lastSharing = { type: 'sharing', on }
+    this.child?.postMessage(this.lastSharing)
   }
 
   /** Each network's own speed limit, for the connections torrents make on it. */
@@ -162,7 +174,8 @@ export class TorrentTransfer {
     private readonly folder: string,
     private files: number[] | undefined,
     initialReceived: number,
-    private readonly seed = false
+    private readonly seed = false,
+    private readonly name?: string
   ) {
     this.received = initialReceived
   }
@@ -242,7 +255,8 @@ export class TorrentTransfer {
         source: this.source,
         folder: this.folder,
         files: this.files,
-        seed: this.seed
+        seed: this.seed,
+        name: this.name
       })
     })
   }

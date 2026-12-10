@@ -70,8 +70,7 @@ test('very long links, names, folders and group names: downloads finish and noth
   // The page: the group open, a download open with its link and folder.
   await page.getByRole('button', { name: /^Expand A group/ }).click()
   const single = list.find((d) => d.url.includes('single=1'))!
-  await page.getByRole('button', { name: `Expand ${single.name}` }).click()
-  await page.getByRole('button', { name: `Expand ${later.name}` }).click()
+  await page.getByRole('button', { name: `Details for ${later.name}` }).click()
   await expect(page.getByRole('list', { name: `Links for ${later.name}` })).toBeVisible()
   // A long group name leaves room for its badge.
   const badge = page.getByRole('article', { name: /group\)$/ }).getByText('2 files')
@@ -93,14 +92,13 @@ test('very long links, names, folders and group names: downloads finish and noth
 
   // Add download with a very long link.
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByLabel('Link or magnet').fill(server.url(longPath + query) + '&again=1')
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(server.url(longPath + query) + '&again=1')
   await expect(dialog.getByLabel('Save as')).toHaveValue(/file-name-in-the-link/)
   if (SHOTS) await page.screenshot({ path: SHOTS + '/long-add.png' })
   await noSideways(page)
-  await dialog.getByRole('button', { name: 'Many links' }).click()
   await dialog
-    .getByLabel('Paste links, one per line')
+    .getByLabel('Links')
     .fill(
       [
         server.url(longPath.replace('.bin', '-other.bin') + query),
@@ -116,6 +114,7 @@ test('very long links, names, folders and group names: downloads finish and noth
   await panel.getByRole('button', { name: 'Close' }).click()
 
   // Delete asks with the long names in view.
+  await page.getByRole('button', { name: 'Close details' }).click()
   await page.getByRole('button', { name: 'Select', exact: true }).click()
   await page
     .getByRole('region', { name: 'Selection' })

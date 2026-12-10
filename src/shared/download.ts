@@ -75,15 +75,21 @@ export interface Download {
   /** Do this first. */
   priority?: boolean
   createdAt: number
+  /** Downloaded again: when that began (how long it took counts from here). */
+  startedAt?: number
   finishedAt?: number
   /** Automatic retries made since it last failed. */
   retries?: number
   /** When it will be retried by itself. */
   retryAt?: number
+  /** The web page the browser download started from: signing in again starts there. */
+  page?: string
   /** Request headers the browser extension passed on (cookies, referrer). */
   headers?: Record<string, string>
   /** They were removed once it finished: to download it again, it starts from the browser. */
   headersRemoved?: boolean
+  /** The site turned its sign-in down: it starts again from the browser. */
+  signInEnded?: boolean
   /** Torrent: info hash. */
   infoHash?: string
   /** Torrent: bytes/s being sent to other people now, and bytes sent in all. */
@@ -96,6 +102,9 @@ export interface Download {
   seedFrom?: number
   /** Why it stopped being shared. */
   seedNote?: string
+  /** It stopped by itself (sharing or "Seed when done" off, or a limit reached), not by hand: it
+   * carries on when that changes. */
+  seedResume?: boolean
   /** Torrent still downloading: the user's choice of whether to share it afterwards. */
   keepSeeding?: boolean
   /** Torrent: its files, in order; `name` is the path inside the torrent. */
@@ -185,3 +194,5 @@ export type DownloadAction =
   | 'first'
   | 'queue'
   | 'start-now'
+  /** Opens its link in the browser (to sign in again: the browser hands it back). */
+  | 'open-page'

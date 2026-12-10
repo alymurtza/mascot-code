@@ -48,15 +48,13 @@ test('seeding: carries on after a restart, stops at its ratio, and never downloa
     const seeding = (): Promise<unknown> =>
       run!.until((l) => l[0]?.status === 'done' && l[0].seeding === 'seeding')
     await seeding()
+    // "Seed when done" off: it moves to Finished; on again, it carries on.
+    await run.call('updateSettings', { seedAfter: false })
+    await run.until((l) => !l[0].seeding && l[0].seedResume === true)
+    await run.call('updateSettings', { seedAfter: true })
+    await seeding()
     await expect(run.page.getByText('Seeding · No one is downloading')).toBeVisible()
-    // Shown beside the networks on every page, and on the tray icon.
-    const side = run.page.getByRole('button', { name: 'Show Pack, seeding' })
-    await run.page
-      .getByRole('button', { name: /^Settings/ })
-      .first()
-      .click()
-    await side.click()
-    await expect(run.page.getByRole('heading', { name: 'Downloads' })).toBeVisible()
+    // Shown on the tray icon.
     expect((await run.call('testTray')).tooltip).toContain('1 seeding')
     // It doesn't take a place in the queue, and clearing finished ones leaves it.
     await run.call('clearFinished')
@@ -73,7 +71,13 @@ test('seeding: carries on after a restart, stops at its ratio, and never downloa
     const other = await swarm.leecher(file, { tracker: {} })
     await run.page.waitForTimeout(1500)
     expect(other.torrent.received).toBe(0)
-    await run.call('resumeAll')
+    // Paused by hand: "Seed when done" off and on again leaves it stopped; started by hand again.
+    await run.call('updateSettings', { seedAfter: false })
+    await run.until((l) => !l[0].seeding)
+    await run.call('updateSettings', { seedAfter: true })
+    await run.page.waitForTimeout(1500)
+    expect((await run.list())[0].seeding).toBeUndefined()
+    await run.call('act', [id], 'seed')
     const [ended] = await run.until((l) => !l[0].seeding, 60_000)
     console.log('ended:', ended.seedNote, '| uploaded', ended.uploaded, 'of', ended.size)
     expect(ended.seedNote).toBe('Finished seeding: reached ratio 1')
@@ -88,7 +92,18 @@ test('seeding: carries on after a restart, stops at its ratio, and never downloa
     expect((await run.call('torrentInfo', { file: file.toString('base64') })).name).toBe('Pack')
     await run.call('updateSettings', { seedHours: 0.0005 })
     await run.until((l) => /hours? passed/.test(l[0].seedNote ?? ''))
+    // A longer time: it carries on by itself.
     await run.call('updateSettings', { seedHours: 24 })
+    await seeding()
+    // No limits: it seeds with no end, and its row shows neither a ratio nor time left.
+    await run.call('updateSettings', { seedRatio: 0, seedHours: 0 })
+    const row = run.page.getByRole('article', { name: 'Pack' }).first()
+    await expect(row).toContainText('uploaded')
+    await expect(row).not.toContainText('Ratio')
+    await expect(row).not.toContainText('left')
+    await run.page.waitForTimeout(1500)
+    expect((await run.list())[0].seeding).toBe('seeding')
+    await run.call('updateSettings', { seedRatio: 1, seedHours: 24 })
 
     // A changed file: it stops, says why, and the file stays as it is.
     await run.call('act', [id], 'seed')
@@ -104,11 +119,73 @@ test('seeding: carries on after a restart, stops at its ratio, and never downloa
 
     // Renaming waits until its files are let go.
     writeFileSync(path, body)
+    // Sharing off: nothing is sent; on again, it seeds again.
+    await run.call('act', [id], 'seed')
+    await seeding()
+    await run.call('updateSettings', { torrentShare: false })
+    await run.until((l) => !l[0].seeding && l[0].seedResume === true)
+    const late = await swarm.leecher(file, { tracker: {} })
+    await run.page.waitForTimeout(3000)
+    expect(late.torrent.received).toBe(0)
+    await run.call('updateSettings', { torrentShare: true })
+    await seeding()
+    await expect.poll(() => late.torrent.received, { timeout: 30_000 }).toBeGreaterThan(0)
+    await swarm.stop(late.client)
+    // Started by hand: "Seed when done" off stops it too, its button is greyed out and starting
+    // it is refused; on again, it carries on.
+    await run.call('updateSettings', { seedAfter: false })
+    await run.until((l) => !l[0].seeding && l[0].seedResume === true)
+    await run.page.getByRole('button', { name: 'Details for Pack' }).click()
+    await run.page.getByRole('complementary').getByRole('button', { name: 'More' }).click()
+    await expect(run.page.getByRole('menuitem', { name: 'Start seeding' })).toBeDisabled()
+    await run.page.keyboard.press('Escape')
+    await run.call('act', [id], 'seed')
+    await run.page.waitForTimeout(1500)
+    expect((await run.list())[0].seeding).toBeUndefined()
+    await run.call('updateSettings', { seedAfter: true })
+    await seeding()
+    // Stopped by hand: sharing off and on again doesn't start it.
+    await run.call('act', [id], 'stop-seed')
+    await run.until((l) => !l[0].seeding)
+    await run.call('updateSettings', { torrentShare: false })
+    await run.call('updateSettings', { torrentShare: true })
+    await run.page.waitForTimeout(1500)
+    expect((await run.list())[0].seeding).toBeUndefined()
+
     await run.call('act', [id], 'seed')
     await seeding()
     await run.call('rename', id, 'Renamed')
     expect((await run.list())[0].seeding).toBeUndefined()
     expect(existsSync(join(downloads, 'Renamed', 'a.bin'))).toBe(true)
+    // It seeds again from where its files are now.
+    await run.call('act', [id], 'seed')
+    await seeding()
+    const renamed = await swarm.leecher(file, { tracker: {} })
+    await expect.poll(() => renamed.torrent.progress, { timeout: 30_000 }).toBe(1)
+    expect(existsSync(join(downloads, 'Pack'))).toBe(false)
+  } finally {
+    await new Promise((r) => tracker.close(r))
+  }
+})
+
+test('a one-file torrent renamed after it finished seeds from its new name', async () => {
+  test.setTimeout(90_000)
+  const { tracker, announce } = await startTracker()
+  try {
+    const one = await swarm.seedOne('movie.mkv', randomFile(3_000_000), { announce })
+    expect(one.torrent.files).toHaveLength(1)
+    const file = Buffer.from(one.torrent.torrentFile)
+    run = await launch({ env: { MASCOT_TEST_TRACKERS: '1' } })
+    await run.call('updateSettings', { seedAfter: true })
+    const id = await addMagnet(magnetTo(one.torrent, one.client))
+    await run.until((l) => l[0]?.status === 'done' && l[0].seeding === 'seeding')
+    await swarm.stop(one.client)
+    await run.call('rename', id, 'Holiday.mkv')
+    expect(existsSync(join(run.downloads, 'Holiday.mkv'))).toBe(true)
+    await run.call('act', [id], 'seed')
+    await run.until((l) => l[0].seeding === 'seeding')
+    const other = await swarm.leecher(file, { tracker: {} })
+    await expect.poll(() => other.torrent.progress, { timeout: 30_000 }).toBe(1)
   } finally {
     await new Promise((r) => tracker.close(r))
   }
@@ -131,7 +208,7 @@ test('seeding shares only the chosen files', async () => {
     await run.until((l) => l[0]?.status === 'done')
     await swarm.stop(client)
     await run.call('setTorrentFiles', id, [0])
-    await run.call('updateSettings', { seedRatio: 0 })
+    await run.call('updateSettings', { seedRatio: 0, seedAfter: true })
     const other = await swarm.leecher(file, { tracker: {} })
     await run.page.waitForTimeout(1500)
     await run.call('act', [id], 'seed')
@@ -144,8 +221,16 @@ test('seeding shares only the chosen files', async () => {
     // Its details are kept only while it's in the list.
     const details = join(run.userData, 'torrents', `${id}.torrent`)
     expect(existsSync(details)).toBe(true)
-    await run.call('act', [id], 'remove')
+    // Cancelled while seeding: it leaves the list and stops sharing; its files stay.
+    await run.call('act', [id], 'cancel')
     expect(existsSync(details)).toBe(false)
+    expect(await run.list()).toHaveLength(0)
+    // The other has the first file now: it mustn't be the one sharing.
+    await swarm.stop(other.client)
+    const after = await swarm.leecher(file, { tracker: {} })
+    await run.page.waitForTimeout(4000)
+    expect(after.torrent.received).toBe(0)
+    expect(existsSync(join(run.downloads, 'Pack', 'a.bin'))).toBe(true)
   } finally {
     await new Promise((r) => tracker.close(r))
   }

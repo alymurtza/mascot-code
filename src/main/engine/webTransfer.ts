@@ -4,6 +4,7 @@ import type { IncomingMessage } from 'node:http'
 import type { Source } from '../../shared/download'
 import type { Adapter } from '../../shared/network'
 import { Connection } from '../net/http'
+import { drive } from '../drive'
 import { describe, DownloadError, httpError, isDiskError } from './errors'
 import { SpeedMeter } from './meter'
 import { PacketTable, type Lease } from './packets'
@@ -101,6 +102,8 @@ export class WebTransfer {
   private failure: DownloadError | null = null
   private lastBytesAt = Date.now()
   private lastError = ''
+  /** The server's answer when it last refused (401, 403…). */
+  private lastStatus?: number
   private sequential = 0
   private sequentialDone = false
   private wake: () => void = () => {}
@@ -178,7 +181,13 @@ export class WebTransfer {
           this.host.networks().length > 0 &&
           this.usableSources().length === 0
         )
-          throw new DownloadError(this.lastError || 'None of the links work', 'source')
+          throw new DownloadError(
+            this.lastError || 'None of the links work',
+            'source',
+            undefined,
+            false,
+            this.lastStatus
+          )
         if (this.host.networks().length === 0) this.lastBytesAt = Date.now()
         if (Date.now() - this.lastBytesAt > GIVE_UP_MS)
           throw new DownloadError(this.lastError || 'The download stopped getting data', 'network')
@@ -380,6 +389,7 @@ export class WebTransfer {
       return
     }
     this.lastError = describe(error)
+    this.lastStatus = error instanceof DownloadError ? error.status : undefined
     const scope = error instanceof DownloadError ? error.scope : 'network'
     if (scope === 'fatal') {
       this.failure = error as DownloadError
@@ -473,6 +483,7 @@ export class WebTransfer {
         this.lane(slot.adapterId).meter.add(chunk.length)
         if (!this.file) throw new Error('Stopped')
         await this.file.write(chunk, 0, chunk.length, position)
+        drive.writes.add(chunk.length)
         position += chunk.length
         if (!onWritten(position)) {
           res.destroy()

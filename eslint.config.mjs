@@ -27,7 +27,7 @@ export default tseslint.config(
   },
   {
     // Plain Node, CommonJS: the native messaging host and build tools.
-    files: ['native/**/*.cjs', 'tools/**/*.cjs'],
+    files: ['native/**/*.cjs', 'tools/**/*.cjs', 'scripts/**/*.cjs'],
     languageOptions: { globals: globals.node, sourceType: 'commonjs' },
     rules: { '@typescript-eslint/no-require-imports': 'off' }
   },

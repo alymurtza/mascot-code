@@ -2,7 +2,7 @@ import { useEffect, useState, type JSX, type ReactNode } from 'react'
 import type { Download, DuplicateMatch } from '@shared/download'
 import { api } from '../bridge'
 import { clock, fitPath, size } from '../format'
-import { get, set } from '../store'
+import { get, inAddWindow, set, tellMain } from '../store'
 import { Sheet } from './ui'
 
 export type DuplicateChoice =
@@ -32,13 +32,14 @@ export function askDuplicate(match: DuplicateMatch, url: string, many = false): 
   })
 }
 
-/** Shows a download on the Downloads page: expanded and scrolled to. */
+/** Shows a download on the Downloads page: its details open and scrolled to. */
 export function showDownload(id: string): void {
+  if (inAddWindow) return tellMain({ do: 'show', id })
   set((s) => ({
     page: 'downloads',
     adding: s.offers[0] ?? null,
     offers: s.offers.slice(1),
-    expanded: new Set([...s.expanded, id]),
+    detail: id,
     focus: id
   }))
 }

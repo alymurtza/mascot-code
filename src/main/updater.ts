@@ -2,10 +2,22 @@
  * Automatic updates from the GitHub releases. The installed app checks a little after it
  * starts and every few hours. With "Download updates by itself" on, a new version downloads in
  * the background and installs when Mascot restarts or quits; with it off, it's offered instead. macOS needs a signed app for this, so there it stays off.
+ * A downloaded update is only installed once its signature checks out (updateSignature.ts).
  */
-import { app } from 'electron'
+import { app, net } from 'electron'
 import type { UpdateState } from '../shared/api'
 import { logProblem } from './log'
+import {
+  checkUpdate,
+  sha512Of,
+  UPDATE_FILE,
+  UpdateRefused,
+  type UpdateKey
+} from './updateSignature'
+import updateKeys from './updateKeys.json'
+
+/** Where releases are (the `publish` repo in electron-builder.yml). */
+const RELEASES = 'https://github.com/alymurtza/mascot/releases/download'
 
 const FIRST_CHECK_MS = 15_000
 const EVERY_MS = 6 * 3600_000
@@ -79,7 +91,10 @@ export class Updates {
     autoUpdater.on('download-progress', (p) =>
       this.set({ status: 'downloading', percent: Math.floor(p.percent) })
     )
-    autoUpdater.on('update-downloaded', (info) => this.set({ status: 'ready', next: info.version }))
+    autoUpdater.on(
+      'update-downloaded',
+      (info) => void this.verify(info.version, info.downloadedFile)
+    )
     autoUpdater.on('error', (error) =>
       this.set({ status: 'error', message: error?.message ?? String(error) })
     )
@@ -110,6 +125,13 @@ export class Updates {
     this.set({ status: 'checking' })
     await new Promise((r) => setTimeout(r, 400))
     if (this.fake === 'available') this.set({ status: 'available', next: '9.9.9' })
+    else if (this.fake === 'refused')
+      this.set({
+        status: 'error',
+        refused: true,
+        next: '9.9.9',
+        message: 'The update isn’t signed by Mascot'
+      })
     else if (this.fake === 'error')
       this.set({ status: 'error', message: 'net::ERR_INTERNET_DISCONNECTED' })
     else this.set({ status: 'current', checkedAt: Date.now() })
@@ -123,6 +145,32 @@ export class Updates {
       await this.updater.downloadUpdate()
     } catch (error) {
       this.set({ status: 'error', message: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /** Ready to install only if the signed update file lists exactly the file downloaded. */
+  private async verify(version: string, file: string): Promise<void> {
+    try {
+      if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new UpdateRefused('The version isn’t valid')
+      const response = await net.fetch(`${RELEASES}/v${version}/${UPDATE_FILE}`)
+      if (response.status === 404) throw new UpdateRefused('The update isn’t signed')
+      if (!response.ok)
+        throw new Error(`The update file couldn’t be downloaded (${response.status})`)
+      const text = await response.text()
+      if (text.length > 1_000_000) throw new UpdateRefused('The update file isn’t readable')
+      checkUpdate(
+        text,
+        updateKeys.keys as UpdateKey[],
+        version,
+        await sha512Of(file),
+        app.getVersion()
+      )
+      this.set({ status: 'ready', next: version })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const refused = error instanceof UpdateRefused
+      logProblem(refused ? 'update refused' : 'update not checked', error)
+      this.set({ status: 'error', next: version, message, ...(refused ? { refused } : {}) })
     }
   }
 
@@ -143,6 +191,7 @@ export class Updates {
   private set(patch: Partial<UpdateState>): void {
     this.state = { ...this.state, ...patch, version: app.getVersion() }
     if (patch.status && patch.status !== 'error') delete this.state.message
+    if (patch.status && !patch.refused) delete this.state.refused
     this.changed(this.state)
   }
 }

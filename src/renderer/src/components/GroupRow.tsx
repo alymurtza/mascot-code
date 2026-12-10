@@ -1,12 +1,11 @@
 import { useState, type JSX } from 'react'
 import type { Download } from '@shared/download'
-import { groupSection, sectionOf } from '@shared/group'
+import { sectionOf } from '@shared/group'
 import { api } from '../bridge'
 import { size, speedParts } from '../format'
 import { Icon } from '../icons'
 import { report, set, toggle, useApp } from '../store'
 import { DownloadRow } from './DownloadRow'
-import { ProgressRing } from './ProgressRing'
 import { retry } from '../retry'
 
 const FOLDER = (
@@ -24,24 +23,31 @@ const FOLDER = (
 
 const UNDER_WAY = new Set(['running', 'waiting', 'checking', 'verifying'])
 
-/** Downloads added together: one row with their total, opening to each of them. */
+/** Downloads added together, in one section (Downloading, Finished…): one row with their total,
+ * opening to each of them. A group with files in several sections has a row in each. */
 export function GroupRow({
   id,
+  section: shownIn,
   members,
+  size: groupSize,
   firstQueued
 }: {
   id: string
+  section: string
   members: Download[]
+  /** How many files the whole group has. */
+  size: number
   firstQueued?: string
 }): JSX.Element {
   const unit = useApp((s) => s.settings.speedUnit)
-  const open = useApp((s) => s.expanded.has(`group:${id}`))
+  const key = `group:${id}:${shownIn}`
+  const open = useApp((s) => s.expanded.has(key))
   const selecting = useApp((s) => s.selecting)
   const chosen = useApp((s) => members.filter((d) => s.selected.has(d.id)).length)
   const [renaming, setRenaming] = useState<string | null>(null)
   const name = members[0].group!.name
   const ids = members.map((d) => d.id)
-  const section = groupSection(members)
+  const section = shownIn
 
   const total = members.reduce((n, d) => n + (d.size ?? 0), 0)
   const received = members.reduce((n, d) => n + Math.min(d.received, d.size ?? d.received), 0)
@@ -70,7 +76,7 @@ export function GroupRow({
         action
       )
       .catch(report)
-  const toggleOpen = (): void => set((s) => ({ expanded: toggle(s.expanded, `group:${id}`) }))
+  const toggleOpen = (): void => set((s) => ({ expanded: toggle(s.expanded, key) }))
   const selectAll = (): void =>
     set((s) => {
       const next = new Set(s.selected)
@@ -83,20 +89,13 @@ export function GroupRow({
     })
 
   const fraction = total ? received / total : done / members.length
-  const tile =
-    section === 'running' ? (
-      <ProgressRing done={fraction} now={0} />
-    ) : (
-      <div className="ftype">{FOLDER}</div>
-    )
   return (
     <article
       className={[
         'dl group',
         open && 'open',
-        section === 'running' && going > 0 && 'running',
-        section === 'attention' && 'attn',
-        chosen === ids.length && 'selected'
+        section === 'attention' && 'bad',
+        chosen === ids.length && 'picked'
       ]
         .filter(Boolean)
         .join(' ')}
@@ -115,51 +114,70 @@ export function GroupRow({
             onClick={(e) => e.stopPropagation()}
             onChange={selectAll}
           />
-        ) : (
-          <button
-            className="chev"
-            type="button"
-            aria-expanded={open}
-            aria-label={`${open ? 'Collapse' : 'Expand'} ${name}`}
-            onClick={(e) => {
-              e.stopPropagation()
-              toggleOpen()
-            }}
-          >
-            <Icon.chev />
-          </button>
-        )}
-        {tile}
-        <div className="main">
-          <div className="name with-badges">
-            <span title={name}>{name}</span>
-            <span className="badge info">{members.length} files</span>
-            {failed > 0 && section !== 'attention' && (
-              <span className="badge bad">{failed} failed</span>
-            )}
+        ) : null}
+        {/* The folder opens and closes the group (so does a click on the row). */}
+        <button
+          className="ft"
+          type="button"
+          aria-expanded={open}
+          aria-label={`${open ? 'Collapse' : 'Expand'} ${name}`}
+          onClick={(e) => {
+            e.stopPropagation()
+            toggleOpen()
+          }}
+        >
+          {FOLDER}
+        </button>
+        <div className="main bar-main">
+          <div className="line">
+            <span className="name" title={name}>
+              {name}
+            </span>
+            <span className="gcount">
+              <span className="num">
+                {members.length < groupSize
+                  ? `${members.length} of ${groupSize} files`
+                  : `${members.length} file${members.length === 1 ? '' : 's'}`}
+              </span>
+              {(parts.length > 0 || failed > 0) && ', '}
+              {parts.join(', ') || (failed ? `${failed} failed` : '')}
+              {failed > 0 && parts.length > 0 && section !== 'attention' && (
+                <span className="bad">, {failed} failed</span>
+              )}
+            </span>
+            <span className="muted">
+              <span className="num">
+                {section === 'done' ? size(total) : `${size(received)} of ${size(total)}`}
+              </span>
+              {section !== 'done' && total > 0 && `, ${Math.floor(fraction * 100)}%`}
+            </span>
           </div>
-          <div className="meta">
-            <span>{parts.join(' · ') || (failed ? `${failed} failed` : '')}</span>
+          {/* One piece per file, as wide as its share of the group, filled as it downloads. */}
+          <div className="pbar chunks" aria-hidden>
+            {members.map((d) => (
+              <span
+                key={d.id}
+                className={d.status === 'paused' || d.status === 'failed' ? 'still' : undefined}
+                style={{ flexGrow: total && d.size ? d.size : total ? total / members.length : 1 }}
+              >
+                <i
+                  style={{
+                    width: `${d.status === 'done' ? 100 : d.size ? Math.min(100, (d.received / d.size) * 100) : 0}%`
+                  }}
+                />
+              </span>
+            ))}
           </div>
         </div>
         <div className="right">
-          <div className="c-side">
-            <span className="num">
-              {section === 'done' ? size(total) : `${size(received)} of ${size(total)}`}
-            </span>
-            {section !== 'done' && total > 0 && (
-              <span className="num">{Math.floor(fraction * 100)}%</span>
-            )}
-          </div>
           {going > 0 && (
-            <div className="speed">
-              {speedValue}
-              <small>{speedUnit}</small>
-            </div>
+            <span className="speed num">
+              {speedValue} {speedUnit}
+            </span>
           )}
           {!selecting && (pauseIds.length > 0 || resumeIds.length > 0) && (
             <button
-              className="icon-btn"
+              className="btn ghost icon"
               type="button"
               aria-label={`${pauseIds.length ? 'Pause' : 'Resume'} ${name}`}
               onClick={(e) => {
@@ -204,16 +222,6 @@ export function GroupRow({
             </form>
           ) : (
             <div className="actions">
-              {pauseIds.length > 0 && (
-                <button className="btn" type="button" onClick={() => run(pauseIds, 'pause')}>
-                  Pause all
-                </button>
-              )}
-              {resumeIds.length > 0 && (
-                <button className="btn" type="button" onClick={() => run(resumeIds, 'resume')}>
-                  Resume all
-                </button>
-              )}
               {failedIds.length > 0 && (
                 <button className="btn primary" type="button" onClick={() => void retry(failedIds)}>
                   Retry failed
@@ -222,8 +230,16 @@ export function GroupRow({
               <button className="btn" type="button" onClick={() => setRenaming(name)}>
                 Rename
               </button>
-              <button className="btn danger" type="button" onClick={() => set({ deleting: ids })}>
-                Delete group…
+              <button
+                className="btn ghost danger-t"
+                type="button"
+                onClick={() => set({ deleting: ids })}
+              >
+                {members.length === groupSize
+                  ? 'Delete group…'
+                  : members.length === 1
+                    ? 'Delete this file…'
+                    : `Delete these ${members.length}…`}
               </button>
             </div>
           )}

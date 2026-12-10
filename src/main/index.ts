@@ -7,18 +7,27 @@ import {
   nativeImage,
   nativeTheme,
   Notification,
+  screen,
   shell
 } from 'electron'
 import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, rename } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import type { DeviceView } from '../shared/api'
+import {
+  EVENT_CHANNEL,
+  POP_PAD,
+  type DeviceView,
+  type PopAnchor,
+  type PopRoom
+} from '../shared/api'
 import type { Download } from '../shared/download'
 import { EXTENSION_STORE_URL } from '../shared/extension'
 import { isDarkPalette, paletteFor, type Settings } from '../shared/settings'
 import { THEMES } from '../shared/themes'
 import { Engine } from './downloads'
 import { emit, serveApi } from './ipc'
+import { drive } from './drive'
 import { acceptLink, linkFromArgs } from './links'
 import {
   log,
@@ -133,7 +142,14 @@ function createWindow(hidden: boolean): BrowserWindow {
     settings.flush()
   })
   window.on('close', (event) => {
-    if (quitting || settings.get().closeAction === 'quit') return
+    if (quitting) return
+    if (settings.get().closeAction === 'quit') {
+      if (!addWindow || addWindow.isDestroyed() || !addWanted) return
+      event.preventDefault()
+      window.hide()
+      quitAfterAdding = true
+      return
+    }
     event.preventDefault()
     window.hide()
     tray.ensure()
@@ -153,6 +169,15 @@ function createWindow(hidden: boolean): BrowserWindow {
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null
   })
+  // The networks pop-up belongs to where it was opened: it goes when the window moves away.
+  for (const change of ['hide', 'minimize', 'move', 'resize', 'blur'] as const)
+    window.on(change as 'hide', hideNetworksPop)
+  loadPage(window)
+  return window
+}
+
+/** Mascot's own page in a window (`#add`: the Add download window), and only that page. */
+function loadPage(window: BrowserWindow, hash?: string): void {
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
@@ -175,21 +200,184 @@ function createWindow(hidden: boolean): BrowserWindow {
     if (items.length) Menu.buildFromTemplate(items).popup()
   })
   if (process.env['ELECTRON_RENDERER_URL'])
-    void window.loadURL(process.env['ELECTRON_RENDERER_URL'])
-  else void window.loadFile(join(__dirname, '../renderer/index.html'))
-  return window
+    void window.loadURL(process.env['ELECTRON_RENDERER_URL'] + (hash ? `#${hash}` : ''))
+  else void window.loadFile(join(__dirname, '../renderer/index.html'), hash ? { hash } : {})
+}
+
+let addWindow: BrowserWindow | null = null
+/** The main window was closed with "Quit" chosen while adding: quit once Add download closes. */
+let quitAfterAdding = false
+/** Add download has closed: quits if the main window was closed meanwhile with "Quit" chosen. */
+function addingEnded(): void {
+  if (!quitAfterAdding) return
+  quitAfterAdding = false
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) app.quit()
+}
+/** The Add download window is meant to be open: closing it by hand puts its link aside. */
+let addWanted = false
+
+/** Add download as its own window: it can be moved anywhere and doesn't dim Mascot. */
+function openAddWindow(): void {
+  addWanted = true
+  if (addWindow && !addWindow.isDestroyed()) {
+    if (!hiddenForTests) addWindow.show()
+    addWindow.focus()
+    return
+  }
+  const window = new BrowserWindow({
+    width: 600,
+    height: 720,
+    // One width, and a height that follows what it shows (fitAddWindow): never resized by hand.
+    resizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    show: false,
+    frame: false,
+    title: 'Add download',
+    backgroundColor: background(),
+    // Its own window, not the main one's child: it stays open while the main window is closed
+    // to the tray or minimised, and has its own taskbar button.
+    ...(process.platform !== 'darwin' ? { icon } : {}),
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      sandbox: true
+    }
+  })
+  addWindow = window
+  window.once('ready-to-show', () => {
+    if (!hiddenForTests) window.show()
+  })
+  window.on('closed', () => {
+    if (addWindow === window) addWindow = null
+    if (addWanted) {
+      addWanted = false
+      emit('add', { to: 'main', do: 'hide' })
+    }
+    addingEnded()
+  })
+  loadPage(window, 'add')
+}
+
+/** Which networks are in use, in a window of its own: it can reach past the main window's edges,
+ * stays on the screen, and never takes the focus (its list still scrolls). */
+let popWindow: BrowserWindow | null = null
+let popAt: { rect: Electron.Rectangle; side: 'above' | 'below'; room: number } | null = null
+const POP_GAP = 8
+
+/** The side it opens on: the one asked for when there's fair room, else the roomier one. Its
+ * height is the room on that side, so it never covers what opened it; its list scrolls. */
+function popSide(
+  rect: Electron.Rectangle,
+  wanted: 'above' | 'below'
+): { side: 'above' | 'below'; room: number } {
+  const area = screen.getDisplayMatching(rect).workArea
+  const above = rect.y - area.y - 2 * POP_GAP
+  const below = area.y + area.height - (rect.y + rect.height) - 2 * POP_GAP
+  const side =
+    (wanted === 'above' ? above : below) >= 280 ? wanted : above > below ? 'above' : 'below'
+  return { side, room: Math.max(120, side === 'above' ? above : below) }
+}
+
+function popRoom(): PopRoom {
+  const area = popAt
+    ? screen.getDisplayMatching(popAt.rect).workArea
+    : screen.getPrimaryDisplay().workArea
+  return {
+    maxWidth: area.width - 2 * POP_GAP,
+    maxHeight: popAt?.room ?? area.height - 2 * POP_GAP
+  }
+}
+
+function toggleNetworksPop(from: BrowserWindow | null, anchor: PopAnchor, side: unknown): boolean {
+  if (!from || from !== mainWindow || from.isMinimized()) return false
+  if (!from.isVisible() && !hiddenForTests) return false
+  if (![anchor?.x, anchor?.y, anchor?.width, anchor?.height].every(Number.isFinite)) return false
+  const content = from.getContentBounds()
+  const rect = {
+    x: Math.round(content.x + anchor.x),
+    y: Math.round(content.y + anchor.y),
+    width: Math.round(anchor.width),
+    height: Math.round(anchor.height)
+  }
+  // Open by this same anchor already: the click closes it.
+  if (popAt && JSON.stringify(popAt.rect) === JSON.stringify(rect)) {
+    hideNetworksPop()
+    return false
+  }
+  popAt = { rect, ...popSide(rect, side === 'below' ? 'below' : 'above') }
+  if (!popWindow || popWindow.isDestroyed() || popWindow.getParentWindow() !== from) {
+    popWindow?.destroy()
+    const window = new BrowserWindow({
+      width: 340,
+      height: 200,
+      show: false,
+      frame: false,
+      transparent: true,
+      hasShadow: false,
+      resizable: false,
+      movable: false,
+      focusable: false,
+      skipTaskbar: true,
+      parent: from,
+      webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: true }
+    })
+    popWindow = window
+    loadPage(window, 'pop')
+    return true
+  }
+  // Each opening: this screen's room, and the list back at its top.
+  popWindow.webContents.send(EVENT_CHANNEL, 'pop', popRoom())
+  // Placed again at its size now; its page sends a new size whenever what it shows changes.
+  const [width, height] = popWindow.getContentSize()
+  fitNetworksPop(width - 2 * POP_PAD, height - 2 * POP_PAD)
+  if (!hiddenForTests) popWindow.showInactive()
+  return true
+}
+
+/** Next to the anchor (above or below it, whichever has room), kept inside the screen. */
+function fitNetworksPop(width: number, height: number): void {
+  if (!popWindow || popWindow.isDestroyed() || !popAt) return
+  if (!(width > 0 && height > 0)) return
+  const { rect, side } = popAt
+  const area = screen.getDisplayMatching(rect).workArea
+  const w = Math.round(Math.min(width, area.width - 2 * POP_GAP))
+  const h = Math.round(Math.min(height, area.height - 2 * POP_GAP))
+  const y = Math.min(
+    Math.max(side === 'above' ? rect.y - POP_GAP - h : rect.y + rect.height + POP_GAP, area.y),
+    area.y + area.height - h
+  )
+  const x = Math.min(Math.max(rect.x, area.x + POP_GAP), area.x + area.width - POP_GAP - w)
+  popWindow.setBounds({
+    x: x - POP_PAD,
+    y: y - POP_PAD,
+    width: w + 2 * POP_PAD,
+    height: h + 2 * POP_PAD
+  })
+  if (!hiddenForTests && !popWindow.isVisible()) popWindow.showInactive()
+}
+
+function hideNetworksPop(): void {
+  popAt = null
+  if (popWindow && !popWindow.isDestroyed()) popWindow.hide()
+}
+
+/** Hidden rather than closed, so it opens again at once. */
+function closeAddWindow(): void {
+  addWanted = false
+  if (addWindow && !addWindow.isDestroyed()) addWindow.hide()
+  addingEnded()
 }
 
 /** A link from outside goes to the window's Add download. */
 function offerLink(candidate: string, headers?: Record<string, string>): void {
   const link = acceptLink(candidate)
   if (!link) return
-  if (!app.isReady() || !mainWindow) {
+  if (!app.isReady() || !mainWindow || mainWindow.isDestroyed()) {
     waitingLink = link
-    if (app.isReady()) showWindow()
+    // The main window's page keeps the links; it loads hidden and opens Add download by itself.
+    if (app.isReady()) mainWindow = createWindow(true)
     return
   }
-  showWindow()
   // A .torrent file goes over as its contents; the window can't read files itself.
   if (/\.torrent$/i.test(link) && existsSync(link))
     return emit('link', { url: basename(link), torrentFile: readFileSync(link).toString('base64') })
@@ -245,12 +433,9 @@ function notify(title: string, body: string, d?: Download): void {
 
 function startAfterAll(): void {
   const chosen = settings.get().afterAll
-  // The Flatpak can't sleep or shut down the computer: it tells you instead.
-  const action =
-    process.env['FLATPAK_ID'] && (chosen === 'sleep' || chosen === 'shutdown') ? 'notify' : chosen
+  // The Flatpak can't sleep or shut down the computer.
+  const action = process.env['FLATPAK_ID'] ? 'nothing' : chosen
   if (action === 'nothing') return
-  if (action === 'notify')
-    return notify('Downloads finished', 'Everything in the queue has finished.')
   const at = Date.now() + AFTER_ALL_MS
   afterAll = {
     action,
@@ -313,6 +498,8 @@ void app.whenReady().then(async () => {
   })
   torrents.setUploadLimit(settings.get().torrentUploadLimit)
   settings.onChange((s) => torrents.setUploadLimit(s.torrentUploadLimit))
+  torrents.setSharing(settings.get().torrentShare)
+  settings.onChange((s) => torrents.setSharing(s.torrentShare))
   setInterval(() => torrents.setLimit(networks.total.rate), 1000).unref()
   engine = new Engine(
     settings,
@@ -323,11 +510,18 @@ void app.whenReady().then(async () => {
         emit('downloads', () => engine.list(), 250)
         updateTray()
       },
-      finished: (d) => notify('Download finished', d.name, d),
+      finished: (d) => settings.get().notifyFinished && notify('Download finished', d.name, d),
       failed: (d) => notify('Download failed', `${d.name}: ${d.message ?? ''}`, d),
       allDone: startAfterAll
     },
-    (path) => shell.trashItem(path),
+    // Tests: a folder of their own (Linux test machines have no Recycle Bin).
+    testing
+      ? async (path) => {
+          const bin = join(app.getPath('userData'), 'test-trash')
+          await mkdir(bin, { recursive: true })
+          await rename(path, join(bin, `${Date.now()}-${basename(path)}`))
+        }
+      : (path) => shell.trashItem(path),
     torrents
   )
   logDownloads(engine.list())
@@ -349,7 +543,10 @@ void app.whenReady().then(async () => {
     emit('settings', s)
     emit('networks', () => networks.views(), 250)
   })
-  setInterval(() => emit('networks', () => networks.views(), 0), 1000).unref()
+  setInterval(() => {
+    emit('drive', { writes: drive.writes.rate(), reads: drive.reads.rate() })
+    emit('networks', () => networks.views(), 0)
+  }, 1000).unref()
   await networks.ready()
   networks.start()
   engine.start()
@@ -369,6 +566,27 @@ void app.whenReady().then(async () => {
 
   serveApi((window) => ({
     ping: async () => 'pong' as const,
+    openAddWindow: async () => openAddWindow(),
+    closeAddWindow: async () => closeAddWindow(),
+    fitAddWindow: async (height) => {
+      if (!window || window !== addWindow || typeof height !== 'number' || !(height > 0)) return
+      const area = screen.getDisplayMatching(window.getBounds()).workArea
+      const [width] = window.getContentSize()
+      window.setContentSize(width, Math.round(Math.min(Math.max(height, 240), area.height - 40)))
+    },
+    toggleNetworksPop: async (anchor, side) => toggleNetworksPop(window, anchor, side),
+    hideNetworksPop: async () => hideNetworksPop(),
+    testPopOpen: async () => popAt !== null,
+    networksPopRoom: async () => popRoom(),
+    fitNetworksPop: async (width, height) => {
+      if (window && window === popWindow && popAt) fitNetworksPop(width, height)
+    },
+    addRelay: async (message) => {
+      if (message?.to !== 'main' && message?.to !== 'add') throw new Error('Unknown message')
+      // Showing a download happens in the main window, so it comes to the front.
+      if (message.to === 'main' && message.do === 'show') showWindow()
+      emit('add', message)
+    },
     windowControl: async (action) => {
       if (!window) return
       if (action === 'minimize') window.minimize()
@@ -378,8 +596,9 @@ void app.whenReady().then(async () => {
       } else window.close()
     },
     initial: async () => {
-      const link = waitingLink
-      waitingLink = undefined
+      // A link waiting for the window is the main window's to show.
+      const link = window === mainWindow ? waitingLink : undefined
+      if (window === mainWindow) waitingLink = undefined
       return {
         settings: settings.get(),
         downloads: engine.list(),
@@ -440,6 +659,11 @@ void app.whenReady().then(async () => {
         else if (action === 'start-now') engine.startNow(id)
         else if (action === 'seed') engine.seed(id)
         else if (action === 'stop-seed') await engine.stopSeed(id)
+        else if (action === 'open-page') {
+          const d = engine.list().find((x) => x.id === id)
+          const url = d?.page ?? d?.url
+          if (url && /^https?:/i.test(url)) await shell.openExternal(url)
+        }
       }
     },
     startAt: async (ids, at) => {
@@ -499,7 +723,6 @@ void app.whenReady().then(async () => {
       if (error) throw new Error('The licence list couldn’t be opened')
     },
     readClipboard: async () => clipboard.readText(),
-    fileExists: async (path) => existsSync(path),
     cancelAfterAll: async () => {
       if (afterAll) clearTimeout(afterAll.timer)
       afterAll = null

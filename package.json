@@ -1,7 +1,7 @@
 {
   "name": "mascot-downloader",
   "productName": "Mascot",
-  "version": "0.7.1",
+  "version": "0.9.2",
   "description": "Download files and torrents faster by using all your internet connections at once.",
   "main": "./out/main/index.js",
   "author": "Mascot Downloader",
@@ -26,11 +26,13 @@
   },
   "dependencies": {
     "electron-updater": "6.8.11",
+    "fs-chunk-store": "5.0.1",
     "koffi": "^2.16.3",
     "webtorrent": "3.0.21"
   },
   "devDependencies": {
     "@base-ui/react": "^1.8.0",
+    "@electron/asar": "3.4.1",
     "@eslint/js": "^9.39.1",
     "@fontsource/fredoka": "^5.3.0",
     "@fontsource/instrument-sans": "^5.3.0",

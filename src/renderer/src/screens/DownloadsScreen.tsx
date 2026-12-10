@@ -1,22 +1,83 @@
 import { useState, type JSX, type ReactNode } from 'react'
 import type { Download } from '@shared/download'
-import { groupSection, groupsOf } from '@shared/group'
+import { groupsOf } from '@shared/group'
 import { api } from '../bridge'
-import { DownloadRow, groupOf, type Group } from '../components/DownloadRow'
+import { DetailPane, DownloadRow, DRAG_TYPE, groupOf, type Group } from '../components/DownloadRow'
 import { GroupRow } from '../components/GroupRow'
+import { popTrigger } from '../components/Sidebar'
 import { SpeedChart } from '../components/SpeedChart'
 import { Section } from '../components/ui'
+import { Icon } from '../icons'
 import { retry } from '../retry'
 import { report, set, useApp } from '../store'
+
+/** Once, after updating from 0.7: what moved. */
+function NewLookNote(): JSX.Element | null {
+  const show = useApp((s) => s.settings.newLookNote)
+  if (!show) return null
+  return (
+    <section className="card upnote" aria-labelledby="upnoteT">
+      <div>
+        <h3 id="upnoteT">Mascot looks different</h3>
+        <ul>
+          <li>
+            Drag a download to another section, or up and down, to change when it runs. This
+            replaces Download first.
+          </li>
+          <li>
+            Networks are grouped by type. Each group has one colour, so colours picked for single
+            networks no longer show. Names, icons and limits stay as they were.
+          </li>
+          <li>Settings are in tabs.</li>
+        </ul>
+      </div>
+      <button
+        className="btn"
+        type="button"
+        onClick={() => void api.updateSettings({ newLookNote: false }).catch(report)}
+      >
+        Got it
+      </button>
+    </section>
+  )
+}
 
 const SECTIONS: [Group, string][] = [
   ['attention', 'Needs attention'],
   ['running', 'Downloading'],
-  ['queued', 'Queued'],
+  ['paused', 'Paused'],
+  ['queued', 'Waiting'],
   ['scheduled', 'Scheduled'],
   ['seeding', 'Seeding'],
   ['done', 'Finished']
 ]
+
+/** The filter tabs: everything, or one section. */
+const FILTERS: [Group | 'all', string][] = [
+  ['all', 'All'],
+  ['running', 'Running'],
+  ['paused', 'Paused'],
+  ['queued', 'Waiting'],
+  ['scheduled', 'Scheduled']
+]
+
+/** Dropping a download on a section does what that section means: start it, pause it, or put it
+ * back in line (before the download it was dropped on). */
+async function moveTo(d: Download, to: Group, before: string | undefined): Promise<void> {
+  const from = groupOf(d)
+  if (to === 'running' && from !== 'running') await api.act([d.id], 'start-now')
+  else if (to === 'paused' && from !== 'paused') await api.act([d.id], 'pause')
+  else if (to === 'queued' && from !== 'queued')
+    await api.act([d.id], from === 'running' ? 'queue' : 'resume')
+  if (to !== 'queued' || before === d.id) return
+  // Then step it along the line to where it was dropped.
+  const line = (await api.initial()).downloads.filter((x) => x.status === 'queued').map((x) => x.id)
+  const at = line.indexOf(d.id)
+  const target = before ? line.indexOf(before) : line.length - 1
+  if (at < 0 || target < 0) return
+  const steps = target > at && before ? target - at - 1 : target - at
+  for (let i = 0; i < Math.abs(steps); i++) await api.reorder(d.id, steps > 0 ? 1 : -1)
+}
 
 /** Runs an action on some downloads, each only where it applies. */
 function each(list: Download[], action: Parameters<typeof api.act>[1]): Promise<void> {
@@ -31,6 +92,9 @@ function each(list: Download[], action: Parameters<typeof api.act>[1]): Promise<
 export function DownloadsScreen(): JSX.Element {
   const { downloads, networks, selected, selecting } = useApp()
   const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState<Group | 'all'>('all')
+  const [over, setOver] = useState<Group | null>(null)
+  const [dragging, setDragging] = useState(false)
   const inUse = networks.filter((n) => n.status === 'in-use' || n.status === 'covering').length
   const anyRunning = downloads.some(
     (d) =>
@@ -77,22 +141,28 @@ export function DownloadsScreen(): JSX.Element {
 
   return (
     <>
-      <div className="head">
+      <div className="head one-line">
         <div>
           <h2>Downloads</h2>
           <p>
-            {inUse} network{inUse === 1 ? '' : 's'} combined
+            <span className="hov" tabIndex={0} {...popTrigger('below')}>
+              {inUse} network{inUse === 1 ? '' : 's'}
+              <Icon.down />
+            </span>{' '}
+            combined
           </p>
         </div>
         <div className="inline">
-          <input
-            className="find"
-            type="search"
-            placeholder="Search downloads"
-            aria-label="Search all downloads"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
+          <label className="find">
+            <Icon.search />
+            <input
+              type="search"
+              placeholder="Search"
+              aria-label="Search all downloads"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
           <button
             className="btn"
             type="button"
@@ -106,10 +176,12 @@ export function DownloadsScreen(): JSX.Element {
             type="button"
             onClick={() => void (anyRunning ? api.pauseAll() : api.resumeAll()).catch(report)}
           >
+            {anyRunning ? <Icon.pause /> : <Icon.play />}
             {anyRunning ? 'Pause all' : 'Resume all'}
           </button>
         </div>
       </div>
+      <NewLookNote />
       {(selecting || chosen.length > 0) && (
         <div className="banner selbar" role="region" aria-label="Selection">
           <span>
@@ -156,65 +228,133 @@ export function DownloadsScreen(): JSX.Element {
         </div>
       )}
       <SpeedChart />
-      {SECTIONS.map(([section, label]) => {
-        const shownGroups = new Set<string>()
-        const rows: ReactNode[] = []
-        let all = 0
-        let shown = 0
-        const firstQueued =
-          section === 'queued'
-            ? downloads.find((d) => groupOf(d) === 'queued' && matches(d))?.id
-            : undefined
-        for (const d of sorted(section)) {
-          const members = d.group ? groups.get(d.group.id) : undefined
-          if (members) {
-            if (shownGroups.has(d.group!.id) || groupSection(members) !== section) continue
-            shownGroups.add(d.group!.id)
-            all += members.length
-            const hits = members.filter(matches)
-            if (!hits.length) continue
-            shown += hits.length
-            rows.push(
-              <GroupRow
-                key={`g:${d.group!.id}`}
-                id={d.group!.id}
-                members={q ? hits : members}
-                firstQueued={firstQueued}
-              />
-            )
-          } else if (groupOf(d) === section) {
-            all++
-            if (!matches(d)) continue
-            shown++
-            rows.push(<DownloadRow key={d.id} d={d} first={d.id === firstQueued} />)
-          }
-        }
-        if ((section === 'attention' || section === 'seeding') && all === 0) return null
-        if (q && rows.length === 0) return null
-        return (
-          <Section
-            key={section}
-            label={label}
-            count={q ? `${shown} of ${all}` : all}
-            tools={
-              section === 'done' && !q && all > 0 ? (
-                <button className="link" type="button" onClick={() => void api.clearFinished()}>
-                  Clear finished
-                </button>
-              ) : section === 'attention' && failed.length > 0 ? (
-                <button className="link" type="button" onClick={() => void retry(failed)}>
-                  Retry all
-                </button>
-              ) : undefined
+      <div className="seg filter" role="tablist" aria-label="Show">
+        {FILTERS.map(([id, label]) => {
+          const n =
+            id === 'all' ? downloads.length : downloads.filter((d) => groupOf(d) === id).length
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={filter === id}
+              onClick={() => setFilter(id)}
+            >
+              {label}
+              <span className="num">{n}</span>
+            </button>
+          )
+        })}
+      </div>
+      <div
+        className="sections"
+        onDragStart={() => setDragging(true)}
+        onDragEnd={() => {
+          setDragging(false)
+          setOver(null)
+        }}
+        onDrop={() => setDragging(false)}
+      >
+        {SECTIONS.map(([section, label]) => {
+          if (filter !== 'all' && filter !== section) return null
+          const shownGroups = new Set<string>()
+          const rows: ReactNode[] = []
+          let all = 0
+          let shown = 0
+          const firstQueued =
+            section === 'queued'
+              ? downloads.find((d) => groupOf(d) === 'queued' && matches(d))?.id
+              : undefined
+          for (const d of sorted(section)) {
+            const whole = d.group ? groups.get(d.group.id) : undefined
+            if (whole) {
+              // A group shows in each section its files are in, under its name, with those files.
+              if (shownGroups.has(d.group!.id) || groupOf(d) !== section) continue
+              shownGroups.add(d.group!.id)
+              const members = whole.filter((m) => groupOf(m) === section)
+              all += members.length
+              const hits = members.filter(matches)
+              if (!hits.length) continue
+              shown += hits.length
+              rows.push(
+                <GroupRow
+                  key={`g:${d.group!.id}`}
+                  id={d.group!.id}
+                  section={section}
+                  members={q ? hits : members}
+                  size={whole.length}
+                  firstQueued={firstQueued}
+                />
+              )
+            } else if (groupOf(d) === section) {
+              all++
+              if (!matches(d)) continue
+              shown++
+              rows.push(<DownloadRow key={d.id} d={d} first={d.id === firstQueued} />)
             }
-          >
-            {rows.length ? rows : <div className="empty">Nothing {label.toLowerCase()}.</div>}
-          </Section>
-        )
-      })}
+          }
+          const dropHere = section === 'running' || section === 'paused' || section === 'queued'
+          // Empty sections show only while dragging (where a download can go) or when picked above.
+          if (all === 0 && filter !== section && !(dragging && dropHere)) return null
+          const drop = dropHere
+            ? {
+                onDragOver: (e: React.DragEvent) => {
+                  if (!e.dataTransfer.types.includes(DRAG_TYPE)) return
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setOver(section)
+                },
+                onDragLeave: (e: React.DragEvent) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node)) setOver(null)
+                },
+                onDrop: (e: React.DragEvent) => {
+                  const id = e.dataTransfer.getData(DRAG_TYPE)
+                  if (!id) return
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setOver(null)
+                  const d = downloads.find((x) => x.id === id)
+                  const before = (e.target as HTMLElement).closest<HTMLElement>('[data-id]')
+                    ?.dataset.id
+                  if (d) void moveTo(d, section, before).catch(report)
+                }
+              }
+            : {}
+          if (q && rows.length === 0) return null
+          return (
+            <Section
+              key={section}
+              label={label}
+              count={q ? `${shown} of ${all}` : all}
+              tools={
+                section === 'done' && !q && all > 0 ? (
+                  <button className="link" type="button" onClick={() => void api.clearFinished()}>
+                    Clear finished
+                  </button>
+                ) : section === 'attention' && failed.length > 0 ? (
+                  <button className="link" type="button" onClick={() => void retry(failed)}>
+                    Retry all
+                  </button>
+                ) : undefined
+              }
+            >
+              <div className={`drop${over === section ? ' over' : ''}`} {...drop}>
+                {rows.length ? (
+                  rows
+                ) : (
+                  <div className="empty">
+                    {dragging && dropHere ? 'Drop here' : `Nothing ${label.toLowerCase()}`}
+                  </div>
+                )}
+              </div>
+            </Section>
+          )
+        })}
+      </div>
       {q && !downloads.some(matches) && (
         <div className="empty">No download matches “{query.trim()}”.</div>
       )}
+      <DetailPane />
     </>
   )
 }

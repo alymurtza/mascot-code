@@ -28,6 +28,20 @@ const size = (n) => {
 }
 const ext = (name) => (/\.([a-z0-9]{1,4})$/i.exec(name)?.[1] ?? 'file').slice(0, 4)
 
+/** Whether version `a` (like 0.9.1) is older than `b`. */
+const older = (a, b) => {
+  const x = String(a).split('.').map(Number)
+  const y = String(b).split('.').map(Number)
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) < (y[i] || 0)
+  return false
+}
+// The extension's version follows Mascot's: a Mascot older than it should be updated.
+const NEEDS = api.runtime.getManifest().version
+const updateNote = (app) =>
+  app.version && older(app.version, NEEDS)
+    ? `<div class="note"><b>Update Mascot to ${esc(NEEDS)} or newer.</b> This one is ${esc(app.version)}. Downloads still go to it.</div>`
+    : ''
+
 const send = (message) => api.runtime.sendMessage({ ...message, site })
 
 function head(pill, off) {
@@ -55,6 +69,7 @@ function render(s, error = '') {
     html =
       head('<span class="pill ok"><i></i>Connected</span>') +
       `<div class="main">
+        ${updateNote(s.app)}
         <div class="row"><div class="grow"><b>Send downloads to Mascot</b><div class="sub">Mascot ${esc(s.app.version ?? '')}</div></div>
         <button class="switch" role="switch" aria-checked="true" aria-label="Send downloads to Mascot" data-act="on"></button></div>
         <div class="card">

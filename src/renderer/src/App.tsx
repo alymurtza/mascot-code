@@ -1,23 +1,28 @@
-import { useEffect, useState, type JSX } from 'react'
+import { useEffect, useRef, useState, type JSX } from 'react'
 import { api, on } from './bridge'
 import { useNow } from './clock'
-import { AddDialog } from './components/AddDialog'
 import { AddPanel } from './components/AddPanel'
 import { WaitingPanel } from './components/WaitingPanel'
 import { DeleteSheet } from './components/DeleteSheet'
+import { SignInSheet } from './components/SignInSheet'
 import { GroupSheet } from './components/GroupSheet'
-import { DuplicateDialog } from './components/DuplicateDialog'
+import { DuplicateDialog, showDownload } from './components/DuplicateDialog'
+import { inBackground, type AddLinks, type AddOptions } from './adding'
 import { Sidebar } from './components/Sidebar'
 import { TitleBar } from './components/TitleBar'
 import { DownloadsScreen } from './screens/DownloadsScreen'
 import { NetworksScreen } from './screens/NetworksScreen'
 import { QueueScreen } from './screens/QueueScreen'
+import { SpeedScreen } from './screens/SpeedScreen'
 import { SettingsScreen } from './screens/SettingsScreen'
 import {
+  closeAdding,
   get,
+  hideAdding,
   loadInitial,
   offer,
   pushSample,
+  setDrive,
   report,
   set,
   toast as showToast,
@@ -26,12 +31,15 @@ import {
 import { applyTheme, paletteInUse } from './theme'
 import { Backdrop } from './components/Backdrop'
 import { isSpecial } from '@shared/settings'
+import { setSizeBits } from './format'
 import { useRetryWatch } from './retry'
+import { showFullTextOnHover } from './fullText'
 
 const TITLES = {
   downloads: 'Downloads',
   networks: 'Networks',
-  queue: 'Queue & schedule',
+  speed: 'Speed',
+  queue: 'Schedule',
   settings: 'Settings'
 }
 
@@ -104,16 +112,25 @@ function UpdateBanner(): JSX.Element | null {
 
 export function App(): JSX.Element {
   const { ready, page, toast, settings } = useApp()
+  // Each page opens at its top, not where the last one was scrolled to.
+  const pageBox = useRef<HTMLElement>(null)
+  useEffect(() => {
+    pageBox.current?.scrollTo(0, 0)
+  }, [page])
+  // Before anything below draws a size.
+  setSizeBits(settings.speedUnit === 'bits' && settings.sizeInBits)
   useRetryWatch()
   useEffect(() => {
     const stops = [
       on('downloads', (downloads) => set({ downloads })),
+      on('drive', setDrive),
       on('networks', pushSample),
       on('settings', (s) => set({ settings: s })),
       on('link', (link) => offer(link)),
       on('afterAll', (afterAll) => set({ afterAll })),
       on('update', (update) => set({ update })),
-      on('show', ({ page }) => set({ page }))
+      // Only the browser extension asks for Settings: it opens on the extension's own tab.
+      on('show', ({ page }) => set({ page, settingsTab: page === 'settings' ? 'browser' : null }))
     ]
     api.initial().then(loadInitial, report)
     api.updateState().then((update) => set({ update }), report)
@@ -122,6 +139,31 @@ export function App(): JSX.Element {
   useEffect(() => {
     if (ready) applyTheme(settings)
   }, [ready, settings])
+  // Add download is its own window: open while there's a link to add, showing it and what waits.
+  useEffect(() => {
+    const sync = (s: ReturnType<typeof get>): void => {
+      void api.addRelay({ to: 'add', adding: s.adding, offers: s.offers }).catch(report)
+      void (s.adding ? api.openAddWindow() : api.closeAddWindow()).catch(report)
+    }
+    const stopSync = useApp.subscribe((s, before) => {
+      if (s.adding !== before.adding || s.offers !== before.offers) sync(s)
+    })
+    const stop = on('add', (m) => {
+      if (m.to !== 'main') return
+      if (m.do === 'hello') sync(get())
+      else if (m.do === 'close') closeAdding()
+      else if (m.do === 'hide') hideAdding()
+      else if (m.do === 'show') showDownload(m.id)
+      else if (m.do === 'toast') showToast(m.text)
+      else if (m.do === 'background')
+        inBackground(m.links as AddLinks, m.options as AddOptions, m.all)
+    })
+    return () => {
+      stopSync()
+      stop()
+    }
+  }, [])
+  useEffect(() => showFullTextOnHover(), [])
   // Files and links dropped anywhere on the window go to Add download.
   useEffect(() => {
     const over = (e: DragEvent): void => e.preventDefault()
@@ -197,21 +239,22 @@ export function App(): JSX.Element {
         {ready ? (
           <>
             <Sidebar />
-            <main className="page">
+            <main className="page" ref={pageBox}>
               <AfterAllBanner />
               <UpdateBanner />
               {page === 'downloads' && <ExtensionBanner />}
               {page === 'downloads' && <DownloadsScreen />}
               {page === 'networks' && <NetworksScreen />}
+              {page === 'speed' && <SpeedScreen />}
               {page === 'queue' && <QueueScreen />}
               {page === 'settings' && <SettingsScreen />}
             </main>
-            <AddDialog />
             <div className="corner">
               <WaitingPanel />
               <AddPanel />
             </div>
             <DeleteSheet />
+            <SignInSheet />
             <GroupSheet />
             <DuplicateDialog />
           </>

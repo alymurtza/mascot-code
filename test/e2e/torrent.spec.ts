@@ -78,8 +78,8 @@ test('adding a magnet through the window shows its files to choose from', async 
   run = await launch()
   const { page } = run
   await page.getByRole('button', { name: 'Add download' }).first().click()
-  const dialog = page.getByRole('dialog', { name: 'Add download' })
-  await dialog.getByLabel('Link or magnet').fill(magnet)
+  const dialog = await run.addDialog()
+  await dialog.getByLabel('Links').fill(magnet)
   const list = dialog.getByRole('group', { name: 'Files' })
   await expect(list.getByRole('checkbox')).toHaveCount(2, { timeout: 30_000 })
   await list.getByRole('checkbox', { name: /small\.txt/ }).uncheck()
@@ -88,20 +88,21 @@ test('adding a magnet through the window shows its files to choose from', async 
   expect(sha256(readFileSync(join(done.path, 'big.bin')))).toBe(sha256(files['big.bin']))
 })
 
-test('a torrent’s files show in its row with their progress; ticking one more later fetches it', async () => {
+test('a torrent’s files show in its details with their progress; ticking one more later fetches it', async () => {
   run = await launch()
   const { page } = run
   const info = await run.call('torrentInfo', { magnet })
   const big = info.files.findIndex((f) => f.name === 'big.bin')
   await run.call('add', { url: magnet, torrent: { source: { magnet }, info, files: [big] } })
   await run.until((l) => l[0]?.status === 'done', 60_000)
-  const row = page.getByRole('article', { name: 'Pack' })
-  await row.click()
-  const list = row.getByRole('group', { name: 'Files' })
+  await page.getByRole('button', { name: 'Details for Pack' }).click()
+  const list = page.getByRole('complementary', { name: 'Details for Pack' }).getByRole('group', {
+    name: 'Files'
+  })
   await expect(list.getByRole('checkbox', { name: 'big.bin' })).toBeChecked()
   await expect(list.getByRole('checkbox', { name: 'small.txt' })).not.toBeChecked()
   await expect(list.locator('.tfile', { hasText: 'big.bin' })).toContainText('100%')
-  await expect(list.locator('.tfile-head')).toContainText('Pack')
+  await expect(list.locator('.tfile-head')).toContainText('1 of 2')
   // Tick the other file: the torrent goes back to fetch it, and finishes with both.
   await list.getByRole('checkbox', { name: 'small.txt' }).check()
   const [done] = await run.until(

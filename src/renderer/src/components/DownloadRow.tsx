@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
+import { Fragment, useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
 import { sectionOf, type Section } from '@shared/group'
 import type { Download, DownloadAction, Source } from '@shared/download'
 import type { SpeedUnit } from '../format'
@@ -11,6 +11,7 @@ import {
   fileTag,
   finishedNote,
   fitPath,
+  past,
   size,
   speedParts,
   uploadSpeed,
@@ -18,7 +19,6 @@ import {
 } from '../format'
 import { Icon } from '../icons'
 import { get, report, set, toast, toggle, useApp } from '../store'
-import { ProgressRing } from './ProgressRing'
 import { retry } from '../retry'
 
 /** The section a download is shown in. */
@@ -86,8 +86,10 @@ function Links({ d }: { d: Download }): JSX.Element {
     }
   }
   return (
-    <div className="mlist-box" onClick={(e) => e.stopPropagation()}>
-      <div className="label">Links</div>
+    <div className="dsec mlist-box" onClick={(e) => e.stopPropagation()}>
+      <div className="dsh">
+        <span>Links</span>
+      </div>
       <ul className="mlist" aria-label={`Links for ${d.name}`}>
         {visible.map((s, i) => {
           const main = s.url === d.url
@@ -216,19 +218,6 @@ function StartAt({ d, onDone }: { d: Download; onDone: () => void }): JSX.Elemen
       <button className="btn" type="button" onClick={onDone}>
         Cancel
       </button>
-    </div>
-  )
-}
-
-function Facts({ items }: { items: [string, ReactNode][] }): JSX.Element {
-  return (
-    <div className="facts">
-      {items.map(([k, v]) => (
-        <div key={k}>
-          {k}
-          <b>{v}</b>
-        </div>
-      ))}
     </div>
   )
 }
@@ -377,8 +366,8 @@ function TorrentFiles({ d }: { d: Download }): JSX.Element {
     if (allBox.current) allBox.current.indeterminate = !all && chosen.length > 0
   })
   return (
-    <div className="tfiles" role="group" aria-label="Files">
-      <label className="tfile tfile-head">
+    <div className="dsec tfiles" role="group" aria-label="Files">
+      <label className="dsh tfile-head">
         <input
           ref={allBox}
           type="checkbox"
@@ -386,14 +375,15 @@ function TorrentFiles({ d }: { d: Download }): JSX.Element {
           aria-label="All files"
           onChange={() => put(all ? [chosen[0] ?? 0] : files.map((_, i) => i))}
         />
-        <span className="tfile-ico">{FOLDER}</span>
-        <span className="tfile-name">{d.name}</span>
-        <span className="tfile-size num">{size(total)}</span>
-        <span className="tfile-pct num">{total ? `${Math.floor((got / total) * 100)}%` : ''}</span>
+        <span>Files</span>
+        <span className="num muted">
+          {chosen.length} of {files.length}, {size(total)}
+          {total ? `, ${Math.floor((got / total) * 100)}%` : ''}
+        </span>
       </label>
-      <div className="tfile-list">
+      <div className="flist">
         {files.map((f, i) => (
-          <label key={i} className={`tfile${chosen.includes(i) ? '' : ' off'}`}>
+          <label key={i} className={`fl tfile${chosen.includes(i) ? '' : ' off'}`}>
             <input
               type="checkbox"
               checked={chosen.includes(i)}
@@ -406,11 +396,12 @@ function TorrentFiles({ d }: { d: Download }): JSX.Element {
                 )
               }
             />
-            <span className="tfile-name" title={f.name}>
+            <span className="fn" title={f.name}>
               {f.name}
             </span>
-            <span className="tfile-size num">{size(f.length)}</span>
-            <span className="tfile-pct num">{pct(f)}</span>
+            <span className="num muted">
+              {size(f.length)}, {pct(f)}
+            </span>
           </label>
         ))}
       </div>
@@ -418,181 +409,249 @@ function TorrentFiles({ d }: { d: Download }): JSX.Element {
   )
 }
 
+function More({ children }: { children: (close: () => void) => ReactNode }): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const away = (e: MouseEvent): void => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false)
+    }
+    const key = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', away)
+    window.addEventListener('keydown', key, true)
+    return () => {
+      document.removeEventListener('mousedown', away)
+      window.removeEventListener('keydown', key, true)
+    }
+  }, [open])
+  return (
+    <div className="dd" ref={box}>
+      <button
+        className="btn ghost icon"
+        type="button"
+        aria-label="More"
+        title="More"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <Icon.more />
+      </button>
+      {open && (
+        <div className="ddm" role="menu">
+          {children(() => setOpen(false))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Where a download comes from, in short. */
+function fromText(d: Download): string {
+  if (d.kind === 'torrent') return d.url.startsWith('magnet:') ? 'Magnet link' : 'Torrent file'
+  try {
+    return new URL(d.url).host
+  } catch {
+    return d.url
+  }
+}
+
 function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
-  const [confirming, setConfirming] = useState(false)
   const [picking, setPicking] = useState(false)
   const [renaming, setRenaming] = useState(false)
+  const unit = useApp((s) => s.settings.speedUnit)
   const queuedOthers = useApp((s) => s.downloads.some((x) => x.status === 'queued'))
   const seedAfter = useApp((s) => s.settings.seedAfter)
+  const canSeed = useApp((s) => s.settings.torrentShare) && seedAfter
+  const retryingNow = useApp((s) => s.retrying.has(d.id))
   const finished = group === 'done' || group === 'seeding'
-  const ranged = d.ranged && d.packets
+  const paused = d.status === 'paused'
+  const underWay = group === 'running' || group === 'paused'
   const links = d.kind === 'web' && (group !== 'done' || d.sources.length > 1)
   const now = useNow(15_000)
   const remaining = d.retryAt ? Math.max(1, Math.round((d.retryAt - now) / 60_000)) : undefined
-  const torrentFiles = d.files
-    ? `${d.files.filter((f) => f.selected).length} of ${d.files.length} chosen`
-    : 'All'
-  const facts: [string, ReactNode][] =
-    d.kind === 'torrent' && group !== 'attention'
-      ? [
-          [finished ? 'Saved to' : 'Saving to', <PathText key="path" path={d.path} />],
-          ['Size', size(d.size)],
-          ['Files', torrentFiles],
-          group === 'done'
-            ? ['Pieces', d.packets ? count(d.packets.total) : '—']
-            : ['Peers', group === 'running' || group === 'seeding' ? count(d.connections) : '—'],
-          ['Uploaded', size(d.uploaded ?? 0)],
-          ['Ratio', ratio(d)]
-        ]
-      : group === 'running'
-        ? [
-            ['Saving to', <PathText key="path" path={d.folder} />],
-            ['Packet size', d.packetSize ? size(d.packetSize) : 'One piece'],
-            ['Links', `${d.sources.filter((s) => s.active).length} in use`],
-            ['Checksum', <ChecksumFact key="checksum" d={d} />]
-          ]
-        : group === 'attention'
-          ? [
-              ['Saving to', <PathText key="path" path={d.folder} />],
-              ['Size', size(d.size)],
-              ['Kept so far', size(d.received)],
-              ['Mascot will', remaining ? `Retry by itself in ${remaining} min` : 'Wait for you']
-            ]
-          : group === 'done'
-            ? [
-                ['Saved to', <PathText key="path" path={d.folder} />],
-                ['Size', size(d.size)],
-                ['Checksum', <ChecksumFact key="checksum" d={d} />],
-                [
-                  'Packets',
-                  d.packets ? `${count(d.packets.total)} × ${size(d.packetSize)}` : 'One piece'
-                ]
-              ]
-            : [
-                ['Saving to', <PathText key="path" path={d.folder} />],
-                ['Size', size(d.size)],
-                [
-                  d.received ? 'Continues' : 'Starts',
-                  group === 'queued'
-                    ? 'When a download slot frees up'
-                    : d.startAt
-                      ? when(d.startAt)
-                      : (d.message ?? '—')
-                ],
-                d.received
-                  ? [
-                      'Kept so far',
-                      `${size(d.received)}${ranged ? ` · ${count(d.packets!.done)} packets` : ''}`
-                    ]
-                  : ['Checksum', <ChecksumFact key="checksum" d={d} />]
-              ]
-  const retryingNow = useApp((s) => s.retrying.has(d.id))
-  const retryNow = (
-    <button
-      className="btn primary"
-      type="button"
-      disabled={retryingNow}
-      onClick={() => void retry([d])}
-    >
-      {retryingNow ? 'Retrying…' : 'Retry now'}
-    </button>
-  )
-  const btn = (label: string, run: () => void, kind = ''): JSX.Element => (
-    <button className={`btn ${kind}`} type="button" onClick={run}>
+  const percent = d.size ? Math.min(100, (d.received / d.size) * 100) : 0
+  const pk = d.packets
+
+  const status =
+    group === 'attention'
+      ? retryingNow
+        ? 'Retrying…'
+        : d.message
+      : paused
+        ? `Paused at ${Math.floor(percent)}%`
+        : group === 'running'
+          ? d.status === 'waiting'
+            ? (d.message ?? 'Waiting')
+            : d.status === 'verifying'
+              ? 'Checking the checksum'
+              : d.status === 'checking'
+                ? 'Checking the link'
+                : `Downloading at ${speedParts(d.speed, unit).join(' ')}`
+          : group === 'queued'
+            ? 'Waiting'
+            : group === 'scheduled'
+              ? d.startAt
+                ? when(d.startAt)
+                : (d.message ?? 'Scheduled')
+              : group === 'seeding'
+                ? seedStatus(d, unit)
+                : (d.seedNote ?? finishedNote(d))
+
+  const facts: [string, ReactNode][] = [['Size', size(d.size)]]
+  if (!finished && d.received > 0)
+    facts.push(['Downloaded', `${size(d.received)}${d.size ? `, ${Math.floor(percent)}%` : ''}`])
+  if (underWay && d.kind === 'web')
+    facts.push([
+      'Packets',
+      pk
+        ? `${count(pk.done)} of ${count(pk.total)}${pk.active ? `, ${pk.active} at once` : ''}`
+        : d.size
+          ? 'One piece: this server can’t send parts of the file'
+          : 'Size not known yet'
+    ])
+  facts.push([finished ? 'Saved to' : 'Saving to', <PathText key="path" path={d.path} />])
+  facts.push(['From', fromText(d)])
+  if (d.kind === 'torrent') {
+    if (d.files)
+      facts.push(['Files', `${d.files.filter((f) => f.selected).length} of ${d.files.length}`])
+    if (group === 'running' || group === 'seeding')
+      facts.push(['Peers', `${count(d.connections)} connected`])
+    facts.push(['Shared', `${size(d.uploaded ?? 0)}, ${ratio(d)}× its size`])
+  } else facts.push(['Checksum', <ChecksumFact key="checksum" d={d} />])
+  if (group === 'attention')
+    facts.push(['Mascot will', remaining ? `Retry by itself in ${remaining} min` : 'Wait for you'])
+  if (group === 'queued' || group === 'scheduled')
+    facts.push([
+      d.received ? 'Continues' : 'Starts',
+      group === 'queued' ? 'When a download slot frees up' : d.startAt ? when(d.startAt) : '—'
+    ])
+  facts.push(['Added', past(d.createdAt)])
+
+  const btn = (label: ReactNode, run: () => void, kind = '', disabled = false): JSX.Element => (
+    <button className={`btn ${kind}`} type="button" onClick={run} disabled={disabled}>
       {label}
     </button>
   )
-  const cancel = confirming
-    ? btn('Click again to cancel', () => void act(d, 'cancel'), 'danger')
-    : btn(
-        finished ? 'Remove from list' : 'Cancel',
-        () => (finished ? void act(d, 'remove') : setConfirming(true)),
-        finished ? '' : 'danger'
-      )
+  const main =
+    group === 'attention'
+      ? d.signInEnded
+        ? btn('Download from browser', () => set({ signingIn: d.id }), 'primary')
+        : btn(retryingNow ? 'Retrying…' : 'Retry', () => void retry([d]), 'primary', retryingNow)
+      : paused
+        ? btn('Resume', () => void act(d, 'resume'), 'primary')
+        : group === 'running'
+          ? d.status !== 'verifying' && btn('Pause', () => void act(d, 'pause'))
+          : group === 'queued'
+            ? btn('Start now', () => void act(d, 'start-now'))
+            : group === 'scheduled'
+              ? btn('Change time', () => setPicking(true))
+              : btn('Open', () => void api.openFile(d.path).catch(report), 'primary')
+  const again =
+    ((group === 'attention' && /changed on the server/.test(d.message ?? '')) ||
+      (finished && d.checksum?.result === 'mismatch')) &&
+    btn('Download again', () => void act(d, 'restart'))
+  const keep = canSeed && (d.keepSeeding ?? true)
+  type Item = [string, () => void, boolean?]
+  const items: Item[] = []
+  if (group === 'running' && queuedOthers) items.push(['Move to queue', () => void act(d, 'queue')])
+  if (underWay || group === 'queued') items.push(['Start at…', () => setPicking(true)])
+  if (d.kind === 'torrent')
+    items.push(
+      finished
+        ? d.seeding && d.seeding !== 'paused'
+          ? ['Stop seeding', () => void act(d, 'stop-seed')]
+          : ['Start seeding', () => void act(d, 'seed'), !canSeed]
+        : [
+            keep ? 'Don’t seed when finished' : 'Keep seeding when finished',
+            () => void act(d, keep ? 'stop-seed' : 'seed'),
+            !canSeed
+          ]
+    )
   // A torrent's files keep their names until it has finished.
-  const renameBtn = (d.kind === 'web' || finished) && btn('Rename…', () => setRenaming(true))
-  const keep = d.keepSeeding ?? seedAfter
-  const seedBtn =
-    d.kind === 'torrent' &&
-    (finished
-      ? d.seeding && d.seeding !== 'paused'
-        ? btn('Stop seeding', () => void act(d, 'stop-seed'))
-        : btn('Start seeding', () => void act(d, 'seed'))
-      : btn(
-          keep ? 'Don’t seed when finished' : 'Keep seeding when finished',
-          () => void act(d, keep ? 'stop-seed' : 'seed')
-        ))
-  let actions: JSX.Element
-  if (renaming) actions = <RenameForm d={d} onDone={() => setRenaming(false)} />
-  else if (picking) actions = <StartAt d={d} onDone={() => setPicking(false)} />
-  else if (group === 'running')
-    actions = (
-      <>
-        {btn(
-          d.status === 'paused' ? 'Resume' : 'Pause',
-          () => void act(d, d.status === 'paused' ? 'resume' : 'pause')
-        )}
-        {!d.priority && btn('Download first', () => void act(d, 'first'))}
-        {queuedOthers && btn('Move to queue', () => void act(d, 'queue'))}
-        {btn('Start at…', () => setPicking(true))}
-        {btn('Show in folder', () => void api.showInFolder(d.path))}
-        {seedBtn}
-        {renameBtn}
-        {btn('Copy link', () => void api.copyText(d.url).then(() => toast('Link copied.')))}
-        {cancel}
-      </>
-    )
-  else if (group === 'attention')
-    actions = (
-      <>
-        {retryNow}
-        {/changed on the server/.test(d.message ?? '') &&
-          btn('Download again', () => void act(d, 'restart'))}
-        {renameBtn}
-        {btn('Copy link', () => void api.copyText(d.url).then(() => toast('Link copied.')))}
-        {cancel}
-      </>
-    )
-  else if (finished)
-    actions = (
-      <>
-        {btn('Open', () => void api.openFile(d.path).catch(report), 'primary')}
-        {btn('Show in folder', () => void api.showInFolder(d.path))}
-        {seedBtn}
-        {renameBtn}
-        {d.checksum?.result === 'mismatch' &&
-          (d.headersRemoved ? (
-            <span className="muted">To download it again, start it from your browser.</span>
-          ) : (
-            btn('Download again', () => void act(d, 'restart'))
-          ))}
-        {cancel}
-        {btn('Move file to Trash', () => void act(d, 'trash'), 'danger')}
-      </>
-    )
-  else
-    actions = (
-      <>
-        {btn('Download first', () => void act(d, 'first'), 'primary')}
-        {btn(group === 'scheduled' ? 'Change time' : 'Start at…', () => setPicking(true))}
-        {renameBtn}
-        {cancel}
-      </>
-    )
+  if (d.kind === 'web' || finished) items.push(['Rename…', () => setRenaming(true)])
+  items.push(['Copy link', () => void api.copyText(d.url).then(() => toast('Link copied.'))])
+
   return (
-    <div className="detail" onClick={(e) => e.stopPropagation()}>
-      {links && <Links d={d} />}
+    <>
+      <div className={`dstat${group === 'attention' ? ' bad' : ''}`}>{status}</div>
+      {underWay && d.size ? (
+        <div className={`pbar${paused ? ' still' : ''}`}>
+          <i style={{ width: `${percent}%` }} />
+        </div>
+      ) : null}
+      {renaming ? (
+        <RenameForm d={d} onDone={() => setRenaming(false)} />
+      ) : picking ? (
+        <StartAt d={d} onDone={() => setPicking(false)} />
+      ) : (
+        <div className="dacts">
+          {main}
+          {again}
+          {(underWay || finished || group === 'attention') &&
+            btn(
+              <>
+                {FOLDER}
+                Show in folder
+              </>,
+              () => void api.showInFolder(d.path),
+              'ghost'
+            )}
+          <More>
+            {(close) =>
+              items.map(([label, run, off]) => (
+                <button
+                  key={label}
+                  type="button"
+                  role="menuitem"
+                  disabled={off}
+                  onClick={() => {
+                    close()
+                    run()
+                  }}
+                >
+                  {label}
+                </button>
+              ))
+            }
+          </More>
+          <button
+            className="btn ghost icon end"
+            type="button"
+            title="Delete"
+            aria-label={`Delete ${d.name}`}
+            onClick={() => set({ deleting: [d.id] })}
+          >
+            <Icon.trash />
+          </button>
+        </div>
+      )}
+      <div className="dfacts">
+        {facts.map(([k, v]) => (
+          <Fragment key={k}>
+            <div className="dk">{k}</div>
+            <div className="dv">{v}</div>
+          </Fragment>
+        ))}
+      </div>
       {d.kind === 'torrent' && d.files && d.files.length > 0 && <TorrentFiles d={d} />}
-      <Facts items={facts} />
-      <div className="actions">{actions}</div>
-    </div>
+      {links && <Links d={d} />}
+    </>
   )
 }
 
 export function DownloadRow({ d, first }: { d: Download; first?: boolean }): JSX.Element {
   const seedHours = useApp((s) => s.settings.seedHours)
+  const seedRatio = useApp((s) => s.settings.seedRatio)
+  const sharing = useApp((s) => s.settings.torrentShare)
   const unit = useApp((s) => s.settings.speedUnit)
-  const open = useApp((s) => s.expanded.has(d.id))
+  const open = useApp((s) => s.detail === d.id)
   const selected = useApp((s) => s.selected.has(d.id))
   const selecting = useApp((s) => s.selecting)
   const retrying = useApp((s) => s.retrying.has(d.id))
@@ -602,209 +661,147 @@ export function DownloadRow({ d, first }: { d: Download; first?: boolean }): JSX
     if (focused) ref.current?.scrollIntoView({ block: 'center' })
   }, [focused])
   const group = groupOf(d)
-  const running = d.status === 'running' || d.status === 'waiting'
   const paused = d.status === 'paused'
-  const pk = d.packets
-  const fraction = d.size ? d.received / d.size : 0
-  const ringDone = pk ? pk.done / pk.total : fraction
-  const ring = (
-    <ProgressRing
-      done={pk ? Math.max(ringDone, fraction) : fraction}
-      now={running && pk ? pk.active / pk.total : 0}
-    />
-  )
-  const packetsLine = pk ? (
-    <span className="num">
-      <b className="c-strong">{count(pk.done)}</b> of {count(pk.total)} packets
-    </span>
-  ) : null
+  const percent = d.size ? Math.min(100, (d.received / d.size) * 100) : 0
   const [speedValue, speedUnit] = speedParts(d.speed, unit)
-  const toggleButton = (
+  const stop = (e: React.MouseEvent): void => e.stopPropagation()
+  const button = (label: ReactNode, run: () => void, kind = '', name?: string): ReactNode => (
     <button
-      className="icon-btn"
+      className={`btn ${kind}`}
       type="button"
-      aria-label={`${paused ? 'Resume' : 'Pause'} ${d.name}`}
+      aria-label={name}
+      title={name}
       onClick={(e) => {
-        e.stopPropagation()
-        void act(d, paused ? 'resume' : 'pause')
+        stop(e)
+        run()
       }}
     >
-      {paused ? <Icon.play /> : <Icon.pause />}
+      {label}
     </button>
   )
-  let tile: JSX.Element = <div className="ftype">{fileTag(d.name, d.kind)}</div>
-  let sub: ReactNode = null
+  // Delete sits in rows with nothing else on the right (waiting, finished); the rest end with
+  // their own button, and Delete is in the details pane.
+  const remove = (
+    <span className="hv">
+      {button(<Icon.trash />, () => set({ deleting: [d.id] }), 'ghost icon', `Delete ${d.name}`)}
+    </span>
+  )
+  // Under way or paused part way: the name over a progress bar.
+  const withBar = group === 'running' || group === 'paused'
+  let line: ReactNode = null
+  let meta: ReactNode = null
   let right: ReactNode = null
-  if (group === 'running') {
-    tile = ring
-    const left =
-      d.status === 'waiting'
-        ? (d.message ?? 'Waiting')
-        : paused
-          ? 'Paused'
-          : d.status === 'verifying'
-            ? 'Checking the checksum'
-            : d.status === 'checking'
-              ? 'Checking the link'
-              : `${duration(d.eta)} left`
-    sub = pk ? (
+  if (withBar) {
+    const of = (
       <>
-        {packetsLine}
-        {running && pk.active > 0 && (
-          <span className="c-now">
-            <span className="c-pulse" aria-hidden />
-            {pk.active} downloading at once
-          </span>
+        <span className="num">{size(d.received)}</span> of{' '}
+        <span className="num">{size(d.size)}</span>
+      </>
+    )
+    line = paused ? (
+      <>
+        Paused at {Math.floor(percent)}%, {of}
+      </>
+    ) : d.status === 'waiting' ? (
+      (d.message ?? 'Waiting')
+    ) : d.status === 'verifying' ? (
+      'Checking the checksum'
+    ) : d.status === 'checking' ? (
+      'Checking the link'
+    ) : d.size ? (
+      <>
+        {of}, {duration(d.eta)} left
+        {(!!d.uploadSpeed || (d.kind === 'torrent' && sharing && d.status === 'running')) && (
+          <>
+            , <span>uploading {uploadSpeed(d.uploadSpeed ?? 0, unit)}</span>
+          </>
         )}
-        {running && !!d.uploadSpeed && (
-          <span>
-            Uploading <span className="num">{uploadSpeed(d.uploadSpeed, unit)}</span>
-          </span>
-        )}
-        {!running && pk.partDone > 0 && <span className="num">· {pk.partDone} part done</span>}
       </>
     ) : (
-      <span>
-        {d.size ? 'One connection: this server can’t send parts of the file' : 'Size not known yet'}
-      </span>
-    )
-    right = (
       <>
-        <div className="c-side">
-          <span className="num">
-            {size(d.received)} of {size(d.size)}
-          </span>
-          <span>{left}</span>
-        </div>
-        <div className="speed">
-          {paused ? (
-            <span className="muted">Paused</span>
-          ) : (
-            <>
-              {speedValue}
-              <small>{speedUnit}</small>
-            </>
-          )}
-        </div>
-        {d.status !== 'verifying' && toggleButton}
+        <span className="num">{size(d.received)}</span>, size not known yet
+      </>
+    )
+    right = paused ? (
+      <>{button('Resume', () => void act(d, 'resume'), '', `Resume ${d.name}`)}</>
+    ) : (
+      <>
+        <span className="speed num">
+          {speedValue} {speedUnit}
+        </span>
+        {d.status !== 'verifying' &&
+          button(<Icon.pause />, () => void act(d, 'pause'), 'ghost icon', `Pause ${d.name}`)}
       </>
     )
   } else if (group === 'queued' || group === 'scheduled') {
-    const badge =
-      group === 'queued' ? (
-        <span className="badge info">{first ? 'Next' : 'Queued'}</span>
-      ) : (
-        <span className="badge gold">Scheduled</span>
-      )
-    const whenText =
-      group === 'scheduled' ? (d.startAt ? when(d.startAt) : (d.message ?? 'Scheduled')) : ''
-    if (d.received > 0) {
-      tile = ring
-      sub = (
-        <>
-          {packetsLine}
-          {pk && pk.partDone > 0 && <span className="num">· {pk.partDone} part done</span>}
-        </>
-      )
-      right = (
-        <>
-          <div className="c-side">
-            <span className="num">
-              {size(d.received)} of {size(d.size)}
-            </span>
-            <span>
-              {group === 'queued'
-                ? first
-                  ? 'Continues next'
-                  : 'Waiting for a turn'
-                : `Continues ${whenText
-                    .replace(/^Tonight/, 'tonight')
-                    .replace(/^Today/, 'today')
-                    .replace(/^Tomorrow/, 'tomorrow')}`}
-            </span>
-          </div>
-          {badge}
-        </>
-      )
-    } else {
-      sub = (
-        <>
-          <span className="num">{size(d.size)}</span>
-          <span>
-            {group === 'queued'
-              ? first
-                ? 'Starts when a download finishes'
-                : 'Waiting in the queue'
-              : whenText}
-          </span>
-        </>
-      )
-      right = badge
-    }
+    meta = (
+      <>
+        <span className="num">
+          {d.received > 0 ? `${size(d.received)} of ${size(d.size)}` : size(d.size)}
+        </span>
+        <span>
+          {group === 'scheduled'
+            ? d.startAt
+              ? when(d.startAt)
+              : (d.message ?? 'Scheduled')
+            : first
+              ? 'Starts next'
+              : 'Waiting'}
+        </span>
+      </>
+    )
+    right = remove
   } else if (group === 'seeding') {
     const left = seedHours * 3600 - (d.seedMs ?? 0) / 1000
-    sub = <span>{seedStatus(d, unit)}</span>
+    meta = (
+      <>
+        <span>{seedStatus(d, unit)}</span>
+        <span className="num">
+          {size(d.uploaded ?? 0)} uploaded{seedRatio > 0 ? `, ratio ${ratio(d)}` : ''}
+        </span>
+        {seedHours > 0 && <span>{duration(Math.max(0, left))} left</span>}
+      </>
+    )
     right = (
       <>
-        <div className="c-side">
-          <span className="num">
-            {size(d.uploaded ?? 0)} uploaded · Ratio {ratio(d)}
-          </span>
-          {seedHours > 0 && <span>{duration(Math.max(0, left))} left</span>}
-        </div>
-        <button
-          className="btn"
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation()
-            void act(d, d.seeding === 'paused' ? 'seed' : 'stop-seed')
-          }}
-        >
-          {d.seeding === 'paused' ? 'Start seeding' : 'Stop seeding'}
-        </button>
+        {button(
+          d.seeding === 'paused' ? 'Start seeding' : 'Stop seeding',
+          () => void act(d, d.seeding === 'paused' ? 'seed' : 'stop-seed')
+        )}
       </>
     )
   } else if (group === 'attention') {
-    sub = <span>{retrying ? 'Retrying…' : d.message}</span>
+    meta = <span>{retrying ? 'Retrying…' : d.message}</span>
     right = (
-      <button
-        className="btn primary"
-        type="button"
-        disabled={retrying}
-        onClick={(e) => {
-          e.stopPropagation()
-          void retry([d])
-        }}
-      >
-        {retrying ? 'Retrying…' : 'Retry'}
-      </button>
+      <>
+        {d.signInEnded
+          ? button('Download from browser', () => set({ signingIn: d.id }), 'primary')
+          : button(
+              <>
+                <Icon.retry />
+                {retrying ? 'Retrying…' : 'Retry'}
+              </>,
+              () => void retry([d]),
+              'primary'
+            )}
+      </>
     )
   } else {
-    sub = (
+    meta = (
       <>
         <span className="num">{size(d.size)}</span>
         <span>{d.seedNote ?? finishedNote(d)}</span>
+        {d.checksum?.result === 'mismatch' && <span className="bad">Checksum doesn’t match</span>}
+        {d.checksum?.result === 'match' && <span className="ok-txt">Checksum matches</span>}
       </>
     )
-    right =
-      d.checksum?.result === 'match' ? (
-        <span className="badge ok">
-          <Icon.check /> Checksum matches
-        </span>
-      ) : d.checksum?.result === 'mismatch' ? (
-        <span className="badge bad">Checksum doesn’t match</span>
-      ) : d.checksum?.result === 'checking' ? (
-        <span className="badge info">Checking…</span>
-      ) : (
-        <span className="badge warn">Not verified</span>
-      )
+    right = remove
   }
   const classes = [
     'dl',
-    open && 'open',
-    running && 'running',
-    group === 'attention' && 'attn',
-    selected && 'selected',
+    group === 'attention' && 'bad',
+    open && 'sel',
+    selected && 'picked',
     focused && 'flash'
   ]
     .filter(Boolean)
@@ -814,54 +811,104 @@ export function DownloadRow({ d, first }: { d: Download; first?: boolean }): JSX
       set((s) => ({ selected: toggle(s.selected, d.id) }))
       return
     }
-    set((s) => ({ expanded: toggle(s.expanded, d.id), focus: null }))
+    set((s) => ({ detail: s.detail === d.id ? null : d.id, focus: null }))
   }
+  const name = (
+    <span className="name" title={d.name}>
+      {d.priority && group !== 'done' && <span className="chip">First</span>}
+      {d.name}
+    </span>
+  )
   return (
     <article
       className={classes}
       ref={ref}
       aria-label={d.name}
       aria-selected={selected || undefined}
+      data-id={d.id}
+      draggable={!selecting && group !== 'done' && group !== 'seeding'}
+      onDragStart={(e) => {
+        e.dataTransfer.setData(DRAG_TYPE, d.id)
+        e.dataTransfer.effectAllowed = 'move'
+      }}
+      onClick={onClick}
     >
-      <div className="row" onClick={onClick}>
-        {selecting ? (
-          <input
-            type="checkbox"
-            className="pick"
-            aria-label={`Select ${d.name}`}
-            checked={selected}
-            onClick={(e) => e.stopPropagation()}
-            onChange={() => set((s) => ({ selected: toggle(s.selected, d.id) }))}
-          />
-        ) : (
-          <button
-            className="chev"
-            type="button"
-            aria-expanded={open}
-            aria-label={`${open ? 'Collapse' : 'Expand'} ${d.name}`}
-            onClick={(e) => {
-              e.stopPropagation()
-              onClick(e)
-            }}
-          >
-            <Icon.chev />
-          </button>
-        )}
-        {tile}
-        <div className="main">
-          <div className="name">
-            {d.priority && group !== 'done' && (
-              <span className="badge gold" style={{ marginRight: 8 }}>
-                First
-              </span>
-            )}
-            <span title={d.name}>{d.name}</span>
+      {selecting ? (
+        <input
+          type="checkbox"
+          className="pick"
+          aria-label={`Select ${d.name}`}
+          checked={selected}
+          onClick={stop}
+          onChange={() => set((s) => ({ selected: toggle(s.selected, d.id) }))}
+        />
+      ) : (
+        <button
+          className="grip"
+          type="button"
+          aria-expanded={open}
+          aria-label={`Details for ${d.name}`}
+          title="Drag to move"
+          onClick={(e) => {
+            stop(e)
+            onClick(e)
+          }}
+        />
+      )}
+      <div className="ft">{fileTag(d.name, d.kind)}</div>
+      {withBar ? (
+        <div className="main bar-main">
+          <div className="line">
+            {name}
+            <span className="muted">{line}</span>
           </div>
-          <div className="meta">{sub}</div>
+          <div className={`pbar${paused ? ' still' : ''}`}>
+            <i style={{ width: `${percent}%` }} />
+          </div>
         </div>
-        <div className="right">{right}</div>
-      </div>
-      {open && <Detail d={d} group={group} />}
+      ) : (
+        <div className="main">
+          {name}
+          <div className="meta">{meta}</div>
+        </div>
+      )}
+      <div className="right">{right}</div>
     </article>
+  )
+}
+
+/** What a dragged download carries. */
+export const DRAG_TYPE = 'application/x-mascot-download'
+
+/** The details of one download, in a pane at the right (a torrent's files are chosen here). */
+export function DetailPane(): JSX.Element | null {
+  const d = useApp((s) => s.downloads.find((x) => x.id === s.detail))
+  const close = (): void => set({ detail: null })
+  useEffect(() => {
+    const key = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape' && !document.querySelector('[role="dialog"]')) close()
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [])
+  if (!d) return null
+  const section = groupOf(d)
+  return (
+    <aside className="dpane" aria-label={`Details for ${d.name}`}>
+      <div className="dph">
+        <div className="ft">{fileTag(d.name, d.kind)}</div>
+        <h2 title={d.name}>{d.name}</h2>
+        <button
+          className="btn ghost icon"
+          type="button"
+          aria-label="Close details"
+          title="Close"
+          onClick={close}
+        >
+          <Icon.x />
+        </button>
+      </div>
+      <Detail key={d.id} d={d} group={section === 'paused' ? 'running' : section} />
+    </aside>
   )
 }

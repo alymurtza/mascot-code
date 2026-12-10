@@ -54,7 +54,7 @@ def shift_until(h, against, target, direction):
 
 # name, accent, surface hue, surface chroma (dark, light), network hues
 THEMES = [
-    ('cream', 'Cream', '#eedab9', 70, (0.012, 0.010)),
+    ('cream', 'Cream', '#d5b997', 70, (0.012, 0.010)),
     ('rose', 'Rose', '#f0708f', 5, (0.014, 0.008)),
     ('ember', 'Ember', '#f2683f', 35, (0.010, 0.008)),
     ('champagne', 'Champagne', '#dcab62', 270, (0.025, 0.006)),
@@ -66,22 +66,38 @@ THEMES = [
     ('violet', 'Violet', '#a080ff', 290, (0.022, 0.010)),
 ]
 
-# The app's own espresso surfaces, kept exactly for Cream dark.
-ESPRESSO = {
-    'bg': '#14100d', 'solid': '#1a1511', 'raised': '#221b16', 'line': '#33291f',
-    'line-soft': '#2a221b', 'ink': '#f2ebe4', 'muted': '#ad9f92', 'faint': '#7d7064'
+def mix(fg, bg, a):
+    """`fg` at opacity `a` over `bg`, as one solid colour."""
+    return rgb_to_hex([f * a + b * (1 - a) for f, b in zip(hex_to_rgb(fg), hex_to_rgb(bg))])
+
+# Cream's surfaces, exactly as the approved 2.0 design has them (docs/design/redesign-2.0.html).
+# side: the sidebar and title bar; pop: menus and hover cards; raised2: a lifted row.
+CREAM = {
+    True: {'bg': '#161513', 'solid': '#1c1a18', 'raised': '#262421', 'side': '#12110f',
+           'pop': '#25231f', 'raised2': '#2e2b27', 'ink': '#efe9de', 'muted': '#aaa398',
+           'faint': '#8a847a'},
+    False: {'bg': '#f9f3ed', 'solid': '#fffcf6', 'raised': '#f1ebe3', 'side': '#f3ede6',
+            'pop': '#fffcf6', 'raised2': '#e8e0d6', 'ink': '#211f1c', 'muted': '#5f5a55',
+            'faint': '#736e68'},
 }
+
+def with_lines(s):
+    """The design's hairlines: the text colour at 8% (line) and 14% (line-2) over the cards."""
+    s['line'] = mix(s['ink'], s['solid'], .08)
+    s['line-soft'] = mix(s['ink'], s['solid'], .05)
+    s['line-2'] = mix(s['ink'], s['solid'], .14)
+    return s
 
 def surfaces(hue, chroma, dark):
     if dark:
-        Ls = dict(bg=.165, solid=.19, raised=.222, line=.30, **{'line-soft': .255}, ink=.95, muted=.75, faint=.60)
+        Ls = dict(bg=.165, solid=.19, raised=.222, side=.145, pop=.215, raised2=.25, ink=.95, muted=.75, faint=.60)
     else:
-        Ls = dict(bg=.968, solid=.995, raised=.982, line=.895, **{'line-soft': .93}, ink=.24, muted=.47, faint=.58)
+        Ls = dict(bg=.968, solid=.995, raised=.95, side=.955, pop=.995, raised2=.925, ink=.24, muted=.47, faint=.58)
     out = {}
     for k, L in Ls.items():
         c = chroma * (0.6 if k in ('ink',) else 1)
         out[k] = oklch_to_hex(L, c, hue)
-    return out
+    return with_lines(out)
 
 def network_colours(accent, dark, bg, solid):
     """Three hues spread away from the accent and each other."""
@@ -103,7 +119,7 @@ def network_colours(accent, dark, bg, solid):
     return dict(zip(('n-wifi', 'n-eth', 'n-usb'), out))
 
 def tokens(key, accent, hue, chroma, dark):
-    s = dict(ESPRESSO) if (key == 'cream' and dark) else surfaces(hue, chroma[0 if dark else 1], dark)
+    s = with_lines(dict(CREAM[dark])) if key == 'cream' else surfaces(hue, chroma[0 if dark else 1], dark)
     bg, solid = s['bg'], s['solid']
     t = dict(s)
     if key == 'cream':
@@ -123,6 +139,7 @@ def tokens(key, accent, hue, chroma, dark):
     # Accent used as text or a thin icon on the page: same hue, shade adjusted only if needed.
     text = shift_until(accent, bg, 4.5, 1 if dark else -1)
     text = shift_until(text, solid, 4.5, 1 if dark else -1)
+    text = shift_until(text, s['raised'], 4.5, 1 if dark else -1)
     t['accent-text'] = text
     t['accent-soft'] = rgba(accent, '.15' if dark else '.14')
     t['glow'] = rgba(accent, '.10' if dark else '.08')
@@ -134,6 +151,7 @@ CHECKS = [  # (fg, bg, minimum, what)
     ('muted', 'bg', 4.5, 'secondary text'), ('muted', 'solid', 4.5, 'secondary text on cards'),
     ('faint', 'solid', 3, 'hints'), ('accent-ink', 'accent', 4.5, 'text on accent buttons'),
     ('accent-text', 'bg', 4.5, 'accent text'), ('accent-text', 'solid', 4.5, 'accent text on cards'),
+    ('accent-text', 'raised', 4.5, 'accent text on raised'),
     ('accent', 'bg', 2.6, 'accent fill against page'),
     ('n-wifi', 'solid', 3, 'network colour'), ('n-eth', 'solid', 3, 'network colour'),
     ('n-usb', 'solid', 3, 'network colour'),

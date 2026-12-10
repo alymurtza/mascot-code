@@ -5,6 +5,18 @@ import type { Adapter } from '../../shared/network'
 import { testMode } from './adapters'
 import { connectOnDevice } from './bind'
 
+/** 127.x.x.x or ::1 (also as ::ffff:127.x.x.x). */
+export function isLoopback(address: string): boolean {
+  return /^(::ffff:)?127\./i.test(address) || address === '::1'
+}
+
+/** The link itself names this computer, not a site whose name leads here (which could reach
+ * programs on this computer that a web page shouldn't). */
+export function namesThisComputer(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '')
+  return h === 'localhost' || h.endsWith('.localhost') || isLoopback(h)
+}
+
 export class NoRouteError extends Error {
   constructor(adapter: Adapter, host: string) {
     super(`${adapter.name} has no address that can reach ${host}`)
@@ -78,8 +90,12 @@ async function connectOnce(
   options: { secure: boolean; timeoutMs: number; signal?: AbortSignal }
 ): Promise<Socket | TLSSocket> {
   const started = Date.now()
+  const own = isIP(address) === 6 ? adapter.ipv6 : adapter.ipv4
+  // This computer itself: it never leaves through a network, and Windows won't connect to it
+  // from a network's address (EADDRNOTAVAIL).
+  const local = isLoopback(address) && namesThisComputer(host) && !isLoopback(own ?? '')
   const onDevice =
-    adapter.device && !testing()
+    adapter.device && !testing() && !local
       ? await connectOnDevice(adapter.device, address, port, options.timeoutMs)
       : null
   if (options.signal?.aborted) {
@@ -88,8 +104,8 @@ async function connectOnce(
   }
   const remaining = Math.max(1000, options.timeoutMs - (Date.now() - started))
   return new Promise((resolve, reject) => {
-    const localAddress = isIP(address) === 6 ? adapter.ipv6 : adapter.ipv4
-    const socket = onDevice ?? plainConnect({ host: address, port, localAddress })
+    const socket =
+      onDevice ?? plainConnect({ host: address, port, ...(local ? {} : { localAddress: own }) })
     track(socket)
     let settled = false
     const finish = (error: Error | null, result?: Socket | TLSSocket): void => {

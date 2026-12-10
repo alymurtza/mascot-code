@@ -70,5 +70,5 @@ test('the data used chart: one column per day, every bar standing on the baselin
   expect(titles[13]).toMatch(new RegExp(`^${new Date().getDate()}: 19\\.`))
   expect(titles[10]).toMatch(/: 19\.80? GB/)
   // Today's date is under its bar.
-  await expect(page.locator('.ulab span').last()).toHaveText(String(new Date().getDate()))
+  await expect(page.locator('.ulab span').last()).toHaveText('Today')
 })

@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "id": "main",
+      "publicKey": "MCowBQYDK2VwAyEAdM2OASUbTO5x+NNF9zsKLMW6Sif3GZbIslLIPdM/F0Y="
+    },
+    {
+      "id": "emergency",
+      "publicKey": "MCowBQYDK2VwAyEA/fepycv2tMhNya7oLn6TwVXGZyrgCzv9jW7XPib9WIw="
+    }
+  ]
+}

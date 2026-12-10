@@ -39,7 +39,7 @@ test('a link that expires while paused: a fresh backup link carries on from ther
   try {
     const { id } = await run.call('add', { url: link(1) })
     await run.until((l) => l[0]?.received > 4e6)
-    await run.page.getByRole('button', { name: 'Expand file.bin' }).click()
+    await run.page.getByRole('button', { name: 'Details for file.bin' }).click()
     const links = run.page.getByRole('list', { name: 'Links for file.bin' })
     await expect(links.getByText(/^Main link · In use: \d+ connections?$/)).toBeVisible()
     await run.call('act', [id], 'pause')
