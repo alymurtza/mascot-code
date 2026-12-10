@@ -3,6 +3,7 @@ import { create } from 'zustand'
 import type { AddMessage, Events, InitialState } from '@shared/api'
 import { api } from './bridge'
 import type { Download } from '@shared/download'
+export { sameWhereUnchanged } from './unchanged'
 import type { NetworkView } from '@shared/network'
 import type { Settings } from '@shared/settings'
 

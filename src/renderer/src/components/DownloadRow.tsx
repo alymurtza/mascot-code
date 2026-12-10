@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
 import { sectionOf, type Section } from '@shared/group'
 import type { Download, DownloadAction, Source } from '@shared/download'
 import type { SpeedUnit } from '../format'
@@ -507,6 +507,7 @@ function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
   const facts: [string, ReactNode][] = [['Size', size(d.size)]]
   if (!finished && d.received > 0)
     facts.push(['Downloaded', `${size(d.received)}${d.size ? `, ${Math.floor(percent)}%` : ''}`])
+  if (!finished && d.size) facts.push(['Remaining', size(Math.max(0, d.size - d.received))])
   if (underWay && d.kind === 'web')
     facts.push([
       'Packets',
@@ -646,7 +647,10 @@ function Detail({ d, group }: { d: Download; group: Group }): JSX.Element {
   )
 }
 
-export function DownloadRow({ d, first }: { d: Download; first?: boolean }): JSX.Element {
+/** Drawn again only when its download or one of the settings it reads changes. */
+export const DownloadRow = memo(Row)
+
+function Row({ d, first }: { d: Download; first?: boolean }): JSX.Element {
   const seedHours = useApp((s) => s.settings.seedHours)
   const seedRatio = useApp((s) => s.settings.seedRatio)
   const sharing = useApp((s) => s.settings.torrentShare)

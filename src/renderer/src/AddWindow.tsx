@@ -3,7 +3,7 @@ import { api, on } from './bridge'
 import { AddDialog } from './components/AddDialog'
 import { DuplicateDialog } from './components/DuplicateDialog'
 import { setSizeBits } from './format'
-import { report, set, tellMain, useApp, type Offer } from './store'
+import { report, sameWhereUnchanged, set, tellMain, useApp, type Offer } from './store'
 import { applyTheme } from './theme'
 import { showFullTextOnHover } from './fullText'
 
@@ -14,7 +14,9 @@ export function AddWindow(): JSX.Element {
   setSizeBits(settings.speedUnit === 'bits' && settings.sizeInBits)
   useEffect(() => {
     const stops = [
-      on('downloads', (downloads) => set({ downloads })),
+      on('downloads', (downloads) =>
+        set((s) => ({ downloads: sameWhereUnchanged(s.downloads, downloads) }))
+      ),
       on('settings', (s) => set({ settings: s })),
       on('add', (m) => {
         if (m.to === 'add') set({ adding: m.adding as Offer | null, offers: m.offers as Offer[] })

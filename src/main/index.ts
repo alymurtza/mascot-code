@@ -98,6 +98,9 @@ function showWindow(): BrowserWindow {
   return mainWindow
 }
 
+/** How long the first window took to show is logged once. */
+let windowTimed = false
+
 function createWindow(hidden: boolean): BrowserWindow {
   const window = new BrowserWindow({
     width: 1120,
@@ -131,6 +134,8 @@ function createWindow(hidden: boolean): BrowserWindow {
   window.once('ready-to-show', () => {
     if (!hiddenForTests && !hidden) window.show()
     sendState()
+    if (!windowTimed) log(`Window ready ${Math.round(performance.now())} ms after start`)
+    windowTimed = true
   })
   // Closing keeps Mascot running in the tray, unless Settings says closing quits.
   // Windows is shutting down or signing out: it may not wait for a normal quit, so everything is
@@ -547,9 +552,14 @@ void app.whenReady().then(async () => {
     emit('drive', { writes: drive.writes.rate(), reads: drive.reads.rate() })
     emit('networks', () => networks.views(), 0)
   }, 1000).unref()
-  await networks.ready()
-  networks.start()
-  engine.start()
+  // The window doesn't wait for the networks: on Windows, naming them runs PowerShell (seconds).
+  void networks
+    .ready()
+    .catch((error) => logProblem('networks could not be listed', error))
+    .then(() => {
+      networks.start()
+      engine.start()
+    })
   // A network's speed limit reaches torrents as soon as it's set or changed.
   settings.onChange(() => engine.shareNetworkLimits())
   applySettings(settings.get())

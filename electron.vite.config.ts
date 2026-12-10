@@ -22,6 +22,10 @@ export default defineConfig({
     root: resolve(__dirname, 'src/renderer'),
     resolve: { alias: { ...shared, '@': resolve(__dirname, 'src/renderer') } },
     plugins: [react()],
-    build: { rollupOptions: { input: resolve(__dirname, 'src/renderer/index.html') } }
+    build: {
+      // Less for the window to load and parse at each start (electron-vite leaves it unminified).
+      minify: true,
+      rollupOptions: { input: resolve(__dirname, 'src/renderer/index.html') }
+    }
   }
 })

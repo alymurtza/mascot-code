@@ -44,6 +44,17 @@ test('pause keeps what it has; resume carries on from there', async () => {
   await run.call('act', [d.id], 'pause')
   const [paused] = await run.until((l) => l[0].status === 'paused')
   const had = paused.received
+  // Its details show what's left, and the close button is just the ×.
+  await run.page.getByRole('button', { name: 'Details for pause.bin' }).click()
+  const pane = run.page.getByRole('complementary', { name: 'Details for pause.bin' })
+  const left = ((6 * 1024 * 1024 - had) / 1024 / 1024).toFixed(1)
+  await expect(pane.locator('.dk', { hasText: 'Remaining' }).locator('+ .dv')).toHaveText(
+    new RegExp(`^${left.replace('.', '\\.')} MB$`)
+  )
+  await expect(pane.getByRole('button', { name: 'Close details' })).toHaveCSS(
+    'border-top-color',
+    'rgba(0, 0, 0, 0)'
+  )
   server.files.get('/pause.bin')!.rate = 0
   const before = server.hits.length
   await run.call('act', [d.id], 'resume')

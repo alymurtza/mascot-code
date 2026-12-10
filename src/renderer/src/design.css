@@ -1283,6 +1283,10 @@ button.ft:hover {
   width: 36px;
   height: 36px;
 }
+/* Just the ×: no border, a soft background on hover. */
+.dph .btn {
+  border-color: transparent;
+}
 .dph h2 {
   font: 600 17px/22px var(--f-brand);
   overflow-wrap: anywhere;

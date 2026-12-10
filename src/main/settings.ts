@@ -52,6 +52,7 @@ function defaults(): Settings {
     afterAll: 'nothing',
     notifyFinished: true,
     speedLimit: 0,
+    speedLimitOn: false,
     torrentUploadLimit: 0,
     seedAfter: false,
     torrentShare: true,
@@ -120,6 +121,9 @@ export function clean(raw: Partial<Settings>, base: Settings = defaults()): Sett
   else if ((raw.afterAll as string) === 'notify') s.afterAll = 'nothing'
   if (typeof raw.notifyFinished === 'boolean') s.notifyFinished = raw.notifyFinished
   if (raw.speedLimit !== undefined) s.speedLimit = num(raw.speedLimit, 0, 1e12, 0)
+  if (typeof raw.speedLimitOn === 'boolean') s.speedLimitOn = raw.speedLimitOn
+  // Before 0.9.3 there was no switch: a limit that was set was on.
+  else if (raw.speedLimit !== undefined) s.speedLimitOn = s.speedLimit > 0
   if (raw.torrentUploadLimit !== undefined)
     s.torrentUploadLimit = num(raw.torrentUploadLimit, 0, 1e12, 0)
   if (typeof raw.seedAfter === 'boolean') s.seedAfter = raw.seedAfter
@@ -133,6 +137,7 @@ export function clean(raw: Partial<Settings>, base: Settings = defaults()): Sett
     !(s.speedLimit > 0 && s.speedLimit < SLOW_MODE_RATE)
   )
     s.speedLimit = SLOW_MODE_RATE
+  if ((raw as { slowMode?: unknown }).slowMode === true) s.speedLimitOn = true
   if (raw.hours) {
     const h = { ...s.hours, ...raw.hours }
     // Before 0.9.1 the hours could end on a date: once past, they had stopped applying.

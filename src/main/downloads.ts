@@ -24,6 +24,7 @@ import { hoursAllow } from '../shared/settings'
 import { describe, DownloadError, isDiskError } from './engine/errors'
 import { PART_SUFFIX, safeName, uniquePath } from './engine/names'
 import { markFromWeb } from './fromWeb'
+import { log } from './log'
 import { seal, unseal } from './secrets'
 import { unsafeNames } from './torrent/paths'
 import { PacketTable } from './engine/packets'
@@ -771,6 +772,12 @@ export class Engine {
     if (valid.length === 0) throw new Error('Choose at least one file')
     const all = valid.length === d.files.length
     job.torrent.files = all ? undefined : valid
+    // A file ticked again counts only what's still on the disk (it may have been deleted).
+    d.files.forEach((f, i) => {
+      if (f.selected || !valid.includes(i) || !f.received) return
+      const path = d.files!.length > 1 ? join(d.path, f.name) : join(d.folder, f.name)
+      if (!existsSync(path) || statSync(path).size !== f.length) f.received = 0
+    })
     d.files.forEach((f, i) => (f.selected = valid.includes(i)))
     d.size = d.files.filter((f) => f.selected).reduce((sum, f) => sum + f.length, 0)
     d.received = d.files
@@ -1358,6 +1365,7 @@ export class Engine {
       // Every 2 s the data goes to the disk, and only then is it recorded as there: after a
       // power cut, nothing is marked done that didn't reach the disk.
       const saver = setInterval(() => {
+        if (transfer.received > 0 && !existsSync(job.partPath)) return this.startAgain(job)
         const filled = transfer.table ? Array.from(transfer.table.filled) : undefined
         void transfer.flush().then(() => {
           if (job.transfer !== transfer) return
@@ -1386,6 +1394,10 @@ export class Engine {
         this.writeNote(job)
         return
       }
+      if (!existsSync(job.partPath)) {
+        d.status = 'paused'
+        return this.startAgain(job)
+      }
       job.finishing = true
       try {
         await this.finish(job)
@@ -1399,6 +1411,13 @@ export class Engine {
       }
       this.fail(job, error)
     }
+  }
+
+  /** Its file was deleted while downloading: what was fetched is gone, so start from nothing.
+   * Not awaited: the restart waits for this run to end. */
+  private startAgain(job: Job): void {
+    log(`web download ${job.d.id}: its file was deleted, starting again`)
+    void this.restart(job.d.id)
   }
 
   private async runTorrent(job: Job): Promise<void> {

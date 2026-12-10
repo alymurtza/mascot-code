@@ -24,6 +24,7 @@ import {
   pushSample,
   setDrive,
   report,
+  sameWhereUnchanged,
   set,
   toast as showToast,
   useApp
@@ -122,7 +123,9 @@ export function App(): JSX.Element {
   useRetryWatch()
   useEffect(() => {
     const stops = [
-      on('downloads', (downloads) => set({ downloads })),
+      on('downloads', (downloads) =>
+        set((s) => ({ downloads: sameWhereUnchanged(s.downloads, downloads) }))
+      ),
       on('drive', setDrive),
       on('networks', pushSample),
       on('settings', (s) => set({ settings: s })),

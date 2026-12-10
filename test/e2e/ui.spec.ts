@@ -1028,6 +1028,18 @@ test('Speed: the total limit and the limit in force now; slow mode became a tota
   await expect(card.getByRole('status')).toHaveText('Now: 256 KB/s')
   await run.call('updateSettings', { slowMode: true } as never)
   expect((await run.call('initial')).settings.speedLimit).toBe(256 * 1024)
+  // Its switch turns it off and keeps the number for turning it back on.
+  const on = card.getByRole('switch', { name: 'Speed limit', exact: true })
+  await expect(on).toBeChecked()
+  await on.click()
+  await expect(card.getByRole('status')).toHaveText('Now: No total limit')
+  await expect(limit).toHaveValue('0.25')
+  await on.click()
+  await expect(card.getByRole('status')).toHaveText('Now: 256 KB/s')
+  // A limit saved before 0.9.3, without the switch, comes back switched on.
+  await run.call('updateSettings', { speedLimitOn: false })
+  await run.call('updateSettings', { speedLimit: 300 * 1024 })
+  expect((await run.call('initial')).settings.speedLimitOn).toBe(true)
   // The limit for set hours is here, with its week; Schedule keeps only the download hours.
   await expect(card.getByRole('switch', { name: 'Speed limit for set hours' })).toBeVisible()
   // Any days: Tuesday only, and the old "every day" is read as all seven.

@@ -120,8 +120,9 @@ export interface Settings {
   afterAll: AfterAll
   /** A notification when each download finishes. */
   notifyFinished: boolean
-  /** Bytes/s for everything together; 0 for none. */
+  /** Bytes/s for everything together; 0 for none. Kept while switched off. */
   speedLimit: number
+  speedLimitOn: boolean
   /** Bytes/s all torrents together may upload; 0 for no limit. */
   torrentUploadLimit: number
   /** Torrents upload at all (downloading or seeding); off: nothing is sent to others. */
@@ -201,6 +202,9 @@ export function hoursAllow(hours: WeeklyHours, date = new Date()): boolean {
   if (!hours.enabled) return true
   return inWindow(date, hours.from, hours.to, (d) => hours.days[d] === true)
 }
+
+/** The total speed limit in force, in bytes/s; 0 for none. */
+export const totalLimit = (s: Settings): number => (s.speedLimitOn ? s.speedLimit : 0)
 
 export function limitWindowActive(window: LimitWindow, date = new Date()): boolean {
   if (!window.enabled) return false

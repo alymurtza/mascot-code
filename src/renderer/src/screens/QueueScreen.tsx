@@ -88,6 +88,9 @@ export function NumberBox(props: {
   unit?: string
   value: number
   onSave: (value: number) => void
+  /** With an on/off switch before the label. */
+  on?: boolean
+  onSwitch?: (on: boolean) => void
 }): JSX.Element {
   const shown = props.value ? String(+props.value.toPrecision(4)) : ''
   // Null until typed in: the box follows the setting, even when it changes from elsewhere.
@@ -96,6 +99,9 @@ export function NumberBox(props: {
   const name = props.name ?? props.label
   return (
     <div className="field">
+      {props.onSwitch && (
+        <Switch checked={!!props.on} label={props.label} onChange={props.onSwitch} />
+      )}
       <span className="lab">{props.label}</span>
       <input
         className="inp num short"

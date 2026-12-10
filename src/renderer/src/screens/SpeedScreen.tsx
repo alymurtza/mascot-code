@@ -1,5 +1,5 @@
 import type { JSX } from 'react'
-import { limitWindowActive, type Settings } from '@shared/settings'
+import { limitWindowActive, totalLimit, type Settings } from '@shared/settings'
 import { api } from '../bridge'
 import { useNow } from '../clock'
 import { fromUnit, inUnit, speed } from '../format'
@@ -15,7 +15,7 @@ export function SpeedScreen(): JSX.Element {
   const now = useNow(30_000)
   // The limit in force now: the lower of the two, as the download engine takes it.
   const limits = [
-    settings.speedLimit,
+    totalLimit(settings),
     limitWindowActive(settings.limitWindow, new Date(now)) ? settings.limitWindow.rate : 0
   ].filter((r) => r > 0)
   const inForce = limits.length ? Math.min(...limits) : 0
@@ -39,7 +39,10 @@ export function SpeedScreen(): JSX.Element {
           name="Total speed limit"
           unit={unit === 'bits' ? 'Mbps' : 'MB/s'}
           value={inUnit(settings.speedLimit, unit)}
-          onSave={(v) => save({ speedLimit: Math.round(fromUnit(v, unit)) })}
+          on={settings.speedLimitOn}
+          onSwitch={(speedLimitOn) => save({ speedLimitOn })}
+          // A number typed in is meant to apply; clearing it turns the limit off.
+          onSave={(v) => save({ speedLimit: Math.round(fromUnit(v, unit)), speedLimitOn: v > 0 })}
         />
         <LimitHours />
         <WeekView kind="limit" />

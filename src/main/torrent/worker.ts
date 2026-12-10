@@ -3,7 +3,7 @@
  * spread over the chosen networks (see peerSockets.ts) without touching anything else.
  * Talks to the main process with the messages in shared/torrent.ts.
  */
-import { statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import type { FromWorker, ToWorker, TorrentInfo, TorrentSource } from '../../shared/torrent'
@@ -264,6 +264,10 @@ function filesAsTheyAre(torrent: Torrent, folder: string, files?: number[]): str
   }
 }
 
+/** A chosen file that had data is gone from the disk. */
+const deleted = (torrent: Torrent, folder: string, files?: number[]): boolean =>
+  chosenOf(torrent, files).some((f) => f.downloaded > 0 && !existsSync(join(folder, f.path)))
+
 /** Seeding: only pieces of the chosen files are shared. */
 function shareOnly(torrent: Torrent, files?: number[]): void {
   if (!files) return
@@ -326,9 +330,7 @@ async function start(m: Extract<ToWorker, { type: 'start' }>): Promise<void> {
       shareOnly(torrent, chosen)
       return send({ type: 'seeding', id, file: file() })
     }
-    if (chosen) {
-      torrent.files.forEach((f: any, i: number) => (chosen.includes(i) ? f.select() : f.deselect()))
-    }
+    if (chosen) choose(torrent, chosen)
     if (progressOf(torrent, chosen).done) void finish()
   })
   torrent.on('download', () => {
@@ -341,6 +343,11 @@ async function start(m: Extract<ToWorker, { type: 'start' }>): Promise<void> {
     if (!entry) return
     if (seed && torrent.ready && ++ticks % 10 === 0) {
       if (filesAsTheyAre(torrent, folder, files) !== asTheyWere) return void fail(id, FILES_CHANGED)
+    }
+    // A file deleted while downloading: start again, which checks what's on disk and fetches the rest.
+    if (!seed && torrent.ready && ++ticks % 10 === 0 && deleted(torrent, folder, entry.files)) {
+      void stop(id).then(() => start({ ...m, files: entry.files }))
+      return
     }
     // Finished pieces don't always come with an event; look each time too.
     if (!seed && torrent.ready && progressOf(torrent, entry.files).done) void finish()
@@ -356,9 +363,14 @@ function select(id: string, files?: number[]): void {
   entry.files = files
   const torrent = entry.torrent
   if (!torrent.ready) return
-  torrent.files.forEach((f: any, i: number) =>
-    !files || files.includes(i) ? f.select() : f.deselect()
-  )
+  choose(torrent, files)
+}
+
+/** Skipped files first: WebTorrent's deselect drops whole pieces, so a piece a skipped file shares
+ * with a chosen one is put back by the chosen file's select. */
+function choose(torrent: Torrent, files?: number[]): void {
+  torrent.files.forEach((f: any, i: number) => files && !files.includes(i) && f.deselect())
+  torrent.files.forEach((f: any, i: number) => (!files || files.includes(i)) && f.select())
 }
 
 /** Stops a torrent; its files are closed once this resolves. */
